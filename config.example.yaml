@@ -17,13 +17,20 @@ swap_timeout: 15m
 # Requests larger than this get a 413. Defaults to 104857600 (100 MiB).
 # max_body_bytes: 104857600
 
+# Global idle timeout for freeing the local GPU. After this much idle time
+# each GPU backend releases its VRAM: a koboldcpp backend unloads its model
+# (process stays up), a command backend stops its process (idle_stop). It
+# fills in the per-backend idle_unload / idle_stop for any backend that does
+# not set one, so one knob frees every GPU backend. A per-backend value wins.
+# idle_unload: 30m
+
 backends:
   # --- koboldcpp, attach mode (no `command`): the router talks to an
   # --- already-running instance and only manages model load/unload.
   - name: kobold
     type: koboldcpp
     base_url: http://127.0.0.1:5001
-    admin_key: ${KCPP_API_KEY}
+    api_key: ${KCPP_API_KEY}
     # Unload the model after 10 min idle to free VRAM (process stays up).
     idle_unload: 10m
 
@@ -33,7 +40,7 @@ backends:
   # - name: kobold
   #   type: koboldcpp
   #   base_url: http://127.0.0.1:5001
-  #   admin_key: ${KCPP_API_KEY}
+  #   api_key: ${KCPP_API_KEY}
   #   command: "koboldcpp --device cuda --openai -port 5001"
   #   workdir: /opt/koboldcpp
   #   # env:
@@ -66,6 +73,22 @@ backends:
   #   # process starts (discovery can't see them while it's down).
   #   extra_models:
   #     - name: llama-70b
+
+  # --- llama.cpp server (llama-server), router mode: one process managing
+  # --- many models, loading/unloading on demand. base_url is the server root
+  # --- (no /v1): the OpenAI API is under /v1, the native API (/models,
+  # --- /health) under the root. The server manages its own models; the router
+  # --- only forwards and (when owned) starts/stops the process.
+  # - name: llama
+  #   type: llamacpp
+  #   base_url: http://127.0.0.1:9931
+  #   command: "llama-server --models-dir /models -port 9931"
+  #   start_timeout: 10m
+  #   idle_unload: 15m         # unload loaded model(s) after idle (process stays warm)
+  #   idle_stop: 1h            # stop the process after idle (frees the GPU)
+  #   # api_key: ${LLAMA_API_KEY}  # if the server runs with --api-key
+  # Model names keep their "/" and ":" (e.g. ggml-org/gemma-3-4b-it-GGUF:Q4_K_M)
+  # and resolve as bare names; they can also be addressed as llama/<name>.
 
 # Short names for clients: alias -> backend/model
 aliases:

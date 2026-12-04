@@ -6,6 +6,7 @@ package main
 
 import (
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"strconv"
 	"strings"
@@ -56,6 +57,13 @@ func (r *Router) handleAdminBackends(w http.ResponseWriter, req *http.Request, p
 		action = parts[2]
 	}
 
+	// The models sub-resource (llama.cpp model management) is handled
+	// separately: it has its own sub-actions (load/unload/reload).
+	if action == "models" {
+		r.handleAdminModels(w, req, b, parts)
+		return
+	}
+
 	switch {
 	case req.Method == http.MethodGet && action == "":
 		r.handleAdminList(w)
@@ -98,6 +106,86 @@ func (r *Router) handleAdminBackends(w http.ResponseWriter, req *http.Request, p
 	default:
 		http.Error(w, "not found", http.StatusNotFound)
 	}
+}
+
+// handleAdminModels serves the llama.cpp model-management sub-resource:
+//
+//	GET  /admin/backends/{name}/models           list models with per-model status
+//	POST /admin/backends/{name}/models/load      load a model (body {"model": ...})
+//	POST /admin/backends/{name}/models/unload    unload a model (body {"model": ...})
+//	POST /admin/backends/{name}/models/reload    refresh the server's model list
+//
+// It is only available for llama.cpp backends; other types get a 400. The
+// model name goes in the JSON body (not the URL) because llama.cpp names can
+// contain "/" and ":".
+func (r *Router) handleAdminModels(w http.ResponseWriter, req *http.Request, b Backend, parts []string) {
+	l, ok := b.(*LlamaCPP)
+	if !ok {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "model management is only available for llamacpp backends"})
+		return
+	}
+	sub := ""
+	if len(parts) > 3 {
+		sub = parts[3]
+	}
+	switch {
+	case req.Method == http.MethodGet && sub == "":
+		writeJSON(w, http.StatusOK, map[string]any{
+			"backend": b.Name(),
+			"models":  l.Models(),
+			"status":  l.ModelStatuses(),
+		})
+
+	case req.Method == http.MethodPost && sub == "load":
+		model, err := modelFromBody(req)
+		if err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
+			return
+		}
+		if err := l.LoadModel(req.Context(), model); err != nil {
+			writeJSON(w, http.StatusBadGateway, map[string]any{"error": err.Error()})
+			return
+		}
+		l.Discover(req.Context())
+		writeJSON(w, http.StatusOK, map[string]any{"backend": b.Name(), "model": model, "status": "loaded"})
+
+	case req.Method == http.MethodPost && sub == "unload":
+		model, err := modelFromBody(req)
+		if err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
+			return
+		}
+		if err := l.UnloadModel(req.Context(), model); err != nil {
+			writeJSON(w, http.StatusBadGateway, map[string]any{"error": err.Error()})
+			return
+		}
+		l.Discover(req.Context())
+		writeJSON(w, http.StatusOK, map[string]any{"backend": b.Name(), "model": model, "status": "unloaded"})
+
+	case req.Method == http.MethodPost && sub == "reload":
+		if err := l.ReloadModels(req.Context()); err != nil {
+			writeJSON(w, http.StatusBadGateway, map[string]any{"error": err.Error()})
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"backend": b.Name(), "models": l.Models()})
+
+	default:
+		http.Error(w, "not found", http.StatusNotFound)
+	}
+}
+
+// modelFromBody reads the "model" field from a JSON request body.
+func modelFromBody(req *http.Request) (string, error) {
+	var in struct {
+		Model string `json:"model"`
+	}
+	if err := json.NewDecoder(req.Body).Decode(&in); err != nil {
+		return "", fmt.Errorf("reading body: %w", err)
+	}
+	if in.Model == "" {
+		return "", fmt.Errorf("model is required")
+	}
+	return in.Model, nil
 }
 
 func (r *Router) handleAdminJobs(w http.ResponseWriter, req *http.Request, parts []string) {

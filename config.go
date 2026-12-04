@@ -27,6 +27,13 @@ type Config struct {
 	// MaxBodyBytes caps the size of a single request body (memory-exhaustion
 	// DoS guard). Defaults to 100 MiB when unset.
 	MaxBodyBytes int64 `yaml:"max_body_bytes"`
+	// IdleUnload is the global idle timeout for freeing the local GPU. After
+	// this much idle time each GPU backend releases its VRAM: a koboldcpp
+	// backend unloads its model (process stays up), and a command backend
+	// stops its process (idle_stop). It fills in the per-backend idle_unload /
+	// idle_stop for any backend that does not set one explicitly, so a single
+	// knob frees every GPU backend.
+	IdleUnload time.Duration `yaml:"idle_unload"`
 	// Jobs are GPU-intensive commands run on a cron schedule, only while the
 	// GPU is free (no GPU backend active).
 	Jobs []Job `yaml:"jobs"`
@@ -34,12 +41,11 @@ type Config struct {
 
 type BackendConfig struct {
 	Name  string `yaml:"name"`
-	Type  string `yaml:"type"` // "koboldcpp" | "openai"
+	Type  string `yaml:"type"` // "koboldcpp" | "openai" | "llamacpp"
 	BaseURL string `yaml:"base_url"`
 
-	// koboldcpp: key for the admin API (and the OpenAI endpoint, if protected)
-	AdminKey string `yaml:"admin_key"`
-	// openai: API key sent to the backend
+	// API key sent to the backend. For koboldcpp it also authenticates the
+	// admin API (it must be the server's --password/--adminpassword when set).
 	APIKey string `yaml:"api_key"`
 
 	// If set, the router owns this backend's process: it spawns it on the
@@ -51,8 +57,8 @@ type BackendConfig struct {
 	HealthPath   string   `yaml:"health_path"`
 	StartTimeout time.Duration `yaml:"start_timeout"`
 
-	// IdleUnload (koboldcpp only): unload the loaded model after this much idle
-	// time, freeing VRAM while the process stays up.
+	// IdleUnload (koboldcpp, llamacpp): unload the loaded model(s) after this
+	// much idle time, freeing VRAM while the process stays up.
 	IdleUnload time.Duration `yaml:"idle_unload"`
 	// IdleStop (owned): kill the process after this much idle time. For a
 	// command backend this is what frees the GPU.
@@ -66,11 +72,11 @@ type BackendConfig struct {
 }
 
 // UsesGPU reports whether the backend consumes the local GPU's VRAM. A backend
-// is a GPU backend by locality: koboldcpp always, and any backend the router
-// owns via command (a local vLLM/Ollama/...). A remote backend (no command)
-// does not touch the local GPU.
+// is a GPU backend by locality: koboldcpp and llama.cpp always (local
+// inference servers), and any backend the router owns via command (a local
+// vLLM/Ollama/...). A remote backend (no command) does not touch the local GPU.
 func (b BackendConfig) UsesGPU() bool {
-	return b.Type == "koboldcpp" || b.Command != ""
+	return b.Type == "koboldcpp" || b.Type == "llamacpp" || b.Command != ""
 }
 
 type ExtraModel struct {
@@ -130,11 +136,11 @@ func LoadConfig(path string) (*Config, error) {
 			return nil, fmt.Errorf("duplicate backend name %q", b.Name)
 		}
 		seen[b.Name] = true
-		if b.Type != "koboldcpp" && b.Type != "openai" {
-			return nil, fmt.Errorf("backend %q: type must be \"koboldcpp\" or \"openai\"", b.Name)
+		if b.Type != "koboldcpp" && b.Type != "openai" && b.Type != "llamacpp" {
+			return nil, fmt.Errorf("backend %q: type must be \"koboldcpp\", \"openai\", or \"llamacpp\"", b.Name)
 		}
-		if b.IdleUnload > 0 && b.Type != "koboldcpp" {
-			return nil, fmt.Errorf("backend %q: idle_unload is only supported for koboldcpp (use idle_stop to free the GPU)", b.Name)
+		if b.IdleUnload > 0 && b.Type != "koboldcpp" && b.Type != "llamacpp" {
+			return nil, fmt.Errorf("backend %q: idle_unload is only supported for koboldcpp and llamacpp (use idle_stop to free the GPU)", b.Name)
 		}
 		if b.BaseURL == "" {
 			return nil, fmt.Errorf("backend %q: base_url is required", b.Name)
@@ -144,11 +150,32 @@ func LoadConfig(path string) (*Config, error) {
 			b.StartTimeout = 10 * time.Minute
 		}
 		if b.HealthPath == "" {
-			if b.Type == "koboldcpp" {
+			switch b.Type {
+			case "koboldcpp":
 				// Works even when no model is loaded.
 				b.HealthPath = "/api/admin/list_options"
-			} else {
+			case "llamacpp":
+				// Lightest liveness check; works before any model loads.
+				b.HealthPath = "/health"
+			default:
 				b.HealthPath = "/v1/models"
+			}
+		}
+	}
+
+	// The global idle_unload fills in the per-backend idle timeouts that are
+	// not set explicitly: a koboldcpp or llamacpp backend gets idle_unload
+	// (unload the model(s), process stays up), and a command backend gets
+	// idle_stop (stop the process, which is what frees its GPU). A per-backend
+	// value always wins over the global.
+	if cfg.IdleUnload > 0 {
+		for i := range cfg.Backends {
+			b := &cfg.Backends[i]
+			if (b.Type == "koboldcpp" || b.Type == "llamacpp") && b.IdleUnload == 0 {
+				b.IdleUnload = cfg.IdleUnload
+			}
+			if b.Command != "" && b.IdleStop == 0 {
+				b.IdleStop = cfg.IdleUnload
 			}
 		}
 	}

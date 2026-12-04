@@ -114,6 +114,8 @@ func NewRouter(cfg *Config) *Router {
 			b = NewKoboldCPP(bc, cfg.SwapTimeout)
 		case "openai":
 			b = NewOpenAIBackend(bc)
+		case "llamacpp":
+			b = NewLlamaCPP(bc)
 		}
 		r.backends[bc.Name] = b
 		r.cfgs[bc.Name] = bc
@@ -124,7 +126,10 @@ func NewRouter(cfg *Config) *Router {
 }
 
 // Resolve maps a client model name to (backend, real model name).
-// Accepts: alias, "backend/model", or a bare name found on any backend.
+// Accepts: alias, "backend/model", or a bare name found on any backend. A bare
+// name may itself contain "/" (llama.cpp names like "ggml-org/...:Q4_K_M"); it
+// is only treated as a "backend/model" target when the part before the first
+// "/" is a known backend.
 func (r *Router) Resolve(model string) (Backend, string, error) {
 	if model == "" {
 		return nil, "", fmt.Errorf("model is required")
@@ -133,7 +138,11 @@ func (r *Router) Resolve(model string) (Backend, string, error) {
 		return r.resolveTarget(target)
 	}
 	if strings.Contains(model, "/") {
-		return r.resolveTarget(model)
+		// "backend/model" only when the prefix is a known backend; otherwise
+		// fall through to the bare-name search below.
+		if prefix, _, ok := strings.Cut(model, "/"); ok && r.backends[prefix] != nil {
+			return r.resolveTarget(model)
+		}
 	}
 	for _, name := range r.order {
 		for _, m := range r.backends[name].Models() {

@@ -58,10 +58,10 @@ func (r *Router) idleLoop(ctx context.Context) {
 				}
 				idle := now.Sub(b.LastActivity())
 
-				// idle_unload is koboldcpp-only: it unloads the model (frees VRAM,
-				// keeps the process). For other backends the process is the model,
-				// so idle_stop (below) is what frees the GPU.
-				if bc.Type == "koboldcpp" && bc.IdleUnload > 0 && idle >= bc.IdleUnload && b.GPUActive() {
+				// idle_unload (koboldcpp, llamacpp): unloads the model(s) (frees
+				// VRAM, keeps the process warm). For other backends the process
+				// is the model, so idle_stop (below) is what frees the GPU.
+				if (bc.Type == "koboldcpp" || bc.Type == "llamacpp") && bc.IdleUnload > 0 && idle >= bc.IdleUnload && b.GPUActive() {
 					log.Printf("[%s] idle for %s, unloading model", name, idle.Round(time.Second))
 					go b.FreeGPU(context.Background())
 				}

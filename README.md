@@ -4,8 +4,9 @@ A small OpenAI-compatible LLM router in Go. It sits in front of one or more engi
 
 - **Model discovery** — model lists come from the backends themselves (koboldcpp admin API / OpenAI `/v1/models`), not from static config. The currently-loaded model is listed by the name koboldcpp reports, so the running model is always requestable.
 - **koboldcpp model management** — the router does **not** load or swap models; koboldcpp loads the requested model itself (when nothing is loaded) and does its own model routing. The router's only admin-API model action is *unloading* the model when idle (`/api/admin/reload_config` with `unload_model`), to free VRAM.
+- **llama.cpp server (router mode)** — a `llamacpp` backend wraps one `llama-server` process in router mode (many models, loaded/unloaded on demand). The router discovers every model (with its status) from the server's native `GET /models`, forwards requests by the `model` field, and exposes the server's load/unload/reload model API through `/admin`. The server manages its own models; the router stays a pure proxy.
 - **Process management** — any backend can be *owned*: the router spawns it, waits for health, restarts it on demand, and kills the whole process tree on idle timeout or shutdown. Omit `command` to attach to an existing instance instead.
-- **VRAM-aware idling** — koboldcpp can *unload* its model after idle time (`idle_unload`; the process stays up, VRAM freed); owned backends can be *killed* after idle time (`idle_stop`), which is how a command backend frees the GPU.
+- **VRAM-aware idling** — koboldcpp can *unload* its model after idle time (`idle_unload`; the process stays up, VRAM freed); owned backends can be *killed* after idle time (`idle_stop`), which is how a command backend frees the GPU. A top-level `idle_unload` sets that idle time for every GPU backend at once (koboldcpp unloads, command backends stop).
 - **GPU arbitration** — the local GPU is a shared resource. A backend is a GPU backend by locality (koboldcpp, or any `command` backend); the router keeps the GPU free by releasing other GPU backends before a model loads, and runs GPU-intensive cron jobs only while the GPU is idle.
 - **Streaming** — SSE responses pass through in real time.
 - **Full OpenAI surface** — the router is a transparent proxy: *any* path under `/v1` (or at the root, without the prefix) is routed to a backend — `chat/completions`, `completions`, `responses`, `embeddings`, `images`, `audio`, `files`, `moderations`, ... The backend decides which endpoints it actually supports; unsupported ones return the backend's own 404/405.
@@ -59,12 +60,13 @@ listen: 127.0.0.1:4000
 refresh_interval: 5m     # model re-discovery period
 swap_timeout: 15m        # legacy, unused (koboldcpp loads models itself)
 max_body_bytes: 104857600  # request-body cap in bytes (default 100 MiB); 413 above it
+idle_unload: 30m         # global: free the GPU after this idle time (see below)
 
 backends:
   - name: kobold
     type: koboldcpp
     base_url: http://127.0.0.1:5001
-    admin_key: ${KCPP_API_KEY}
+    api_key: ${KCPP_API_KEY}
     idle_unload: 10m     # unload model after idle (process stays up)
     # command: "koboldcpp --device cuda --openai -port 5001"   # <- own the process
     # idle_stop: 1h      # kill the process after idle (owned only)
@@ -78,6 +80,16 @@ backends:
     extra_models:      # declare the model so it can be aliased before it starts
       - name: llama-70b
 
+  # llama.cpp server in router mode: one process, many models, loaded on demand.
+  # base_url is the server root (no /v1).
+  - name: llama
+    type: llamacpp
+    base_url: http://127.0.0.1:9931
+    command: "llama-server --models-dir /models -port 9931"
+    start_timeout: 10m
+    idle_unload: 15m   # unload loaded model(s) after idle (process stays warm)
+    idle_stop: 1h      # stop the process after idle (frees the GPU)
+
   - name: openai-cloud
     type: openai
     base_url: https://api.openai.com/v1
@@ -86,6 +98,7 @@ backends:
 aliases:
   qwen: kobold/Qwen3.8-27B-Swift.kcppt
   llama: vllm/llama-70b
+  gemma: llama/ggml-org/gemma-3-4b-it-GGUF:Q4_K_M   # llama.cpp name keeps its "/"
 
 jobs:
   - name: nightly-train
@@ -101,16 +114,24 @@ jobs:
 
 | Option | Applies to | Meaning |
 |---|---|---|
-| `name`, `type`, `base_url` | all | identity; `type` is `koboldcpp` or `openai` |
-| `admin_key` | koboldcpp | Bearer key for the admin + OpenAI endpoints; must be the server's `--password`/`--adminpassword` when set |
-| `api_key` | openai | Bearer key sent to the backend |
+| `name`, `type`, `base_url` | all | identity; `type` is `koboldcpp`, `openai`, or `llamacpp`. For `llamacpp`, `base_url` is the server root (no `/v1`); for the others it is the OpenAI root |
+| `api_key` | all | Bearer key sent to the backend (llama.cpp `--api-key`); for koboldcpp it also authenticates the admin API and must be the server's `--password`/`--adminpassword` when set |
 | `command` | all | **set it to make the router own the process** (spawn/restart/kill); omit to attach |
 | `workdir`, `env` | owned | process working dir and extra `KEY=VALUE` env vars |
 | `start_timeout` | owned | max wait for the process to answer its health check (default 10m) |
-| `health_path` | owned | path probed for readiness (defaults: kcpp `/api/admin/list_options`, openai `/v1/models`); any HTTP response counts |
-| `idle_unload` | koboldcpp | unload the loaded model after this idle time (frees VRAM, process stays up) |
+| `health_path` | owned | path probed for readiness (defaults: kcpp `/api/admin/list_options`, llamacpp `/health`, openai `/v1/models`); any HTTP response counts |
+| `idle_unload` | koboldcpp, llamacpp | unload the loaded model(s) after this idle time (frees VRAM, process stays up) |
 | `idle_stop` | owned | kill the process after this idle time (for a command backend, this frees the GPU) |
 | `extra_models` | all | models the backend serves that discovery can't report; always listed (even when a command backend isn't running), so they can be routed to / aliased. For koboldcpp, `template` is a `.kcpps` override for raw `.gguf` |
+
+### Global `idle_unload`
+
+The top-level `idle_unload` is a single knob that frees the GPU of *every* GPU backend after the same idle time, so you do not have to set `idle_unload` on each koboldcpp/llamacpp backend and `idle_stop` on each command backend separately. After the idle period elapses:
+
+- a **koboldcpp** or **llamacpp** backend unloads its model(s) (VRAM freed, process stays up) — the same as its per-backend `idle_unload`;
+- a **command** backend stops its process — the same as its per-backend `idle_stop` (for a command backend the process *is* the model, so stopping it frees the GPU).
+
+It only fills in a per-backend timeout that is not set explicitly: a per-backend `idle_unload` (koboldcpp/llamacpp) or `idle_stop` (owned) always wins over the global for that backend. Remote backends (no `command`) are not GPU backends and are never affected.
 
 ### Model resolution
 
@@ -119,6 +140,8 @@ The `model` field of a request is resolved in this order:
 1. `aliases` entry → `backend/model`
 2. explicit `backend/model`
 3. bare name, first backend (in config order) that lists it
+
+A name is treated as `backend/model` only when the part before the first `/` is a known backend. This lets llama.cpp model names that contain `/` and `:` (e.g. `ggml-org/gemma-3-4b-it-GGUF:Q4_K_M`) be used as bare names — they are not misread as a `backend/model` target — while the explicit `llama/ggml-org/...` form still works.
 
 ### Model name rewriting
 
@@ -141,15 +164,26 @@ Endpoints a backend does not implement (e.g. `embeddings` on a text-only koboldc
 - **Owned mode** (`command` set): the router spawns the process on startup, captures its output (tail via the admin API), restarts it when a request finds it dead, and kills the process tree on `idle_stop` or shutdown.
 - **The router never loads or swaps models.** Koboldcpp loads the requested model itself when nothing is loaded, and does its own model routing otherwise. The router just forwards every request to the backend.
 - The loaded model is reported by its GGUF name (e.g. `koboldcpp/MyModel-Q4_K_M`), which is not a `.kcppt` in `list_options`. The router adds it to the model list (prefix stripped) so the running model can be requested by the name koboldcpp actually reports.
+- With nothing loaded, `/api/v1/model` answers 200 with the sentinel `inactive`. The router treats that as unloaded: no phantom model in the list, no unload requests against an already-unloaded backend.
 - `idle_unload` issues `reload_config` with `unload_model` after the idle period, freeing VRAM while keeping the process warm. The next request is forwarded as usual; koboldcpp reloads the model itself.
 
 ### Passwords and the protected-model sentinel
 
-If koboldcpp runs with `--password` (or `--adminpassword`), set `admin_key` to that password. Without it:
+If koboldcpp runs with `--password` (or `--adminpassword`), set `api_key` to that password. Without it:
 
 - `/api/admin/list_options` answers **200 with an empty body** (not 401), so the router falls back to `/v1/models` for discovery
-- `/api/v1/model` answers the sentinel `koboldcpp/protected-model`; the router treats that as "a model is loaded" (so it forwards, not reloads) and logs a warning once — fix `admin_key` to get the real model name tracked and listed
+- `/api/v1/model` answers the sentinel `koboldcpp/protected-model`; the router treats that as "a model is loaded" (so it forwards, not reloads) and logs a warning once — fix `api_key` to get the real model name tracked and listed
 - `reload_config` answers `{"success": false}`; the router's unload then polls `/api/v1/model` for up to 60s waiting for the model to actually unload, times out (it can't, without the admin key), and reports the failure
+
+## How llama.cpp backends work
+
+A `llamacpp` backend wraps one `llama-server` process. It works in both single-model mode and **router mode** (launched with no model, e.g. `llama-server --models-dir /models`), where one process manages many models, loading and unloading them on demand (LRU).
+
+- **`base_url` is the server root** (e.g. `http://127.0.0.1:9931`), not the OpenAI root. The OpenAI API is served under `/v1` and the native API (`/models`, `/health`) under the root.
+- **Discovery** uses the server's native `GET /models` endpoint, which in router mode lists *every* model with its `status` (`loaded`, `unloaded`, `loading`, `sleeping`, `downloading`, ...). An unloaded model is listed too, so it can be requested — the server loads it on demand. If the native endpoint is unavailable (single-model mode), discovery falls back to the OpenAI `GET /v1/models` endpoint (no per-model status).
+- **The router never loads or swaps models.** It forwards every request to the server's `/v1` root and lets the server route by the `model` field (loading the model on demand). This is the same pure-proxy stance as koboldcpp.
+- **Model management** is exposed through the admin API (see below): list models with status, load/unload a specific model, and reload the server's model list. These call the server's own `POST /models/load`, `POST /models/unload`, and `GET /models?reload=1`.
+- **GPU**: a `llamacpp` backend is a GPU backend by locality. `idle_unload` unloads the loaded model(s) via the server's model API (frees VRAM, the process stays up and warm) — the same stance as koboldcpp; `idle_stop` (owned) stops the process to free everything. The server's own LRU also manages per-model VRAM.
 
 ## GPU arbitration
 
@@ -164,6 +198,7 @@ How a backend is freed:
 | Backend | Active when | Freed by |
 |---|---|---|
 | koboldcpp (owned or attached) | a model is loaded | unload the model (admin API) |
+| llamacpp (owned or attached) | a model is loaded | unload the model(s) (model API); `idle_stop` stops the process |
 | openai, owned (vLLM, Ollama you spawn) | the process is running | stop the process tree |
 
 An attached backend the router can't control (e.g. an Ollama you run yourself, no `command`) is not a GPU backend: the router neither counts it as busy nor tries to free it. To bring it under arbitration, own it — set `command` so the router spawns and can kill the process.
@@ -221,6 +256,10 @@ Notes:
 | `POST /admin/backends/{name}/stop` | kill the managed process |
 | `POST /admin/backends/{name}/unload` | unload the model (koboldcpp) |
 | `POST /admin/backends/{name}/discover` | re-discover models now |
+| `GET /admin/backends/{name}/models` | llama.cpp: list models with per-model status |
+| `POST /admin/backends/{name}/models/load` | llama.cpp: load a model (body `{"model": ...}`) |
+| `POST /admin/backends/{name}/models/unload` | llama.cpp: unload a model (body `{"model": ...}`) |
+| `POST /admin/backends/{name}/models/reload` | llama.cpp: refresh the server's model list |
 | `GET /admin/jobs` | all jobs: schedule, next/last run, last exit, running |
 | `GET /admin/jobs/{name}` | one job |
 | `GET /admin/jobs/{name}/logs?lines=100` | tail captured job output |

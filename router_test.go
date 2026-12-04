@@ -31,7 +31,8 @@ type mockKCPP struct {
 	reloadDelay time.Duration
 	reloads     int
 	// When set, /api/v1/model answers 200 with an empty result while
-	// nothing is loaded (like real koboldcpp does).
+	// nothing is loaded. By default it answers the "inactive" sentinel,
+	// which is what real koboldcpp does.
 	emptyResultWhenUnloaded bool
 	// When set, /api/v1/model always answers the protected-model sentinel
 	// (what koboldcpp returns when --password is set and the key is bad).
@@ -61,8 +62,8 @@ func (m *mockKCPP) handler() http.Handler {
 				json.NewEncoder(w).Encode(map[string]any{"result": ""})
 				return
 			}
-			w.WriteHeader(http.StatusServiceUnavailable)
-			fmt.Fprint(w, `{"error":"no model loaded"}`)
+			// Real koboldcpp answers 200 with the "inactive" sentinel.
+			json.NewEncoder(w).Encode(map[string]any{"result": "inactive"})
 			return
 		}
 		json.NewEncoder(w).Encode(map[string]any{"result": loaded})
@@ -616,6 +617,67 @@ func TestKoboldCPPUnloadWithEmptyModelID(t *testing.T) {
 	}
 }
 
+func TestKoboldCPPInactiveSentinel(t *testing.T) {
+	// Regression: koboldcpp answers 200 with {"result":"inactive"} on
+	// /api/v1/model while nothing is loaded. The router must treat that as
+	// unloaded: no phantom model in the list, and no repeated unloads.
+	mock := &mockKCPP{options: []string{"A.kcppt"}, reloadDelay: 100 * time.Millisecond}
+	srv := httptest.NewServer(mock.handler())
+	defer srv.Close()
+
+	cfg := &Config{Backends: []BackendConfig{{Name: "kobold", Type: "koboldcpp", BaseURL: srv.URL}}}
+	cfg.SwapTimeout = 30 * time.Second
+	r := NewRouter(cfg)
+	k := r.backends["kobold"].(*KoboldCPP)
+	if err := k.Discover(context.Background()); err != nil {
+		t.Fatalf("discover: %v", err)
+	}
+	if k.State() != StateUnloaded {
+		t.Fatalf("state = %v, want unloaded", k.State())
+	}
+	if k.LoadedModel() != "" {
+		t.Fatalf("loaded model = %q, want empty", k.LoadedModel())
+	}
+	for _, m := range k.Models() {
+		if m.Name == "inactive" {
+			t.Fatalf("model list contains phantom %q", m.Name)
+		}
+	}
+
+	// Load a model (koboldcpp loads it itself), refresh state, unload.
+	rec := doRequest(t, r, "POST", "/v1/chat/completions", chatBody("A.kcppt", false))
+	if rec.Code != 200 {
+		t.Fatalf("chat: status %d: %s", rec.Code, rec.Body.String())
+	}
+	if err := k.Discover(context.Background()); err != nil {
+		t.Fatalf("discover: %v", err)
+	}
+	if k.LoadedModel() != "A.kcppt" {
+		t.Fatalf("loaded model = %q, want A.kcppt", k.LoadedModel())
+	}
+	if err := k.FreeGPU(context.Background()); err != nil {
+		t.Fatalf("free GPU: %v", err)
+	}
+	if k.State() != StateUnloaded {
+		t.Fatalf("state = %v, want unloaded", k.State())
+	}
+
+	// Unloading an already-unloaded backend must not send another
+	// reload_config request.
+	mock.mu.Lock()
+	reloads := mock.reloads
+	mock.mu.Unlock()
+	if err := k.FreeGPU(context.Background()); err != nil {
+		t.Fatalf("second free GPU: %v", err)
+	}
+	mock.mu.Lock()
+	reloads2 := mock.reloads
+	mock.mu.Unlock()
+	if reloads2 != reloads {
+		t.Fatalf("second free GPU issued %d reloads, want 0", reloads2-reloads)
+	}
+}
+
 func TestKoboldCPPProtectedModelSentinel(t *testing.T) {
 	// With --password set and a bad/missing admin key, /api/v1/model
 	// answers the protected sentinel. The router must not treat that as
@@ -766,6 +828,8 @@ func TestUsesGPU(t *testing.T) {
 	}{
 		{"koboldcpp attached", BackendConfig{Name: "k", Type: "koboldcpp", BaseURL: "x"}, true},
 		{"koboldcpp owned", BackendConfig{Name: "k", Type: "koboldcpp", BaseURL: "x", Command: "kcpp"}, true},
+		{"llamacpp attached", BackendConfig{Name: "l", Type: "llamacpp", BaseURL: "x"}, true},
+		{"llamacpp owned", BackendConfig{Name: "l", Type: "llamacpp", BaseURL: "x", Command: "llama-server"}, true},
 		{"openai remote", BackendConfig{Name: "o", Type: "openai", BaseURL: "x"}, false},
 		{"openai owned", BackendConfig{Name: "o", Type: "openai", BaseURL: "x", Command: "vllm"}, true},
 	}
@@ -792,6 +856,64 @@ func TestConfigRejectsIdleUnloadOnNonKobold(t *testing.T) {
 	}
 	if _, err := LoadConfig(path); err == nil {
 		t.Fatalf("LoadConfig: expected an error for idle_unload on a non-kobold backend")
+	}
+}
+
+func TestGlobalIdleUnload(t *testing.T) {
+	// The top-level idle_unload fills in the per-backend idle timeouts that
+	// are not set explicitly: koboldcpp gets idle_unload, a command backend
+	// gets idle_stop. A per-backend value wins, and a remote backend (no
+	// command) is left alone.
+	dir := t.TempDir()
+	path := filepath.Join(dir, "config.yaml")
+	if err := os.WriteFile(path, []byte(
+		"listen: 127.0.0.1:4000\n"+
+			"idle_unload: 30m\n"+
+			"backends:\n"+
+			"  - name: kobold\n"+
+			"    type: koboldcpp\n"+
+			"    base_url: http://127.0.0.1:5001\n"+
+			"  - name: vllm\n"+
+			"    type: openai\n"+
+			"    base_url: http://127.0.0.1:8000/v1\n"+
+			"    command: vllm serve\n"+
+			"  - name: custom\n"+
+			"    type: openai\n"+
+			"    base_url: http://127.0.0.1:9000/v1\n"+
+			"    command: vllm serve\n"+
+			"    idle_stop: 1h\n"+
+			"  - name: cloud\n"+
+			"    type: openai\n"+
+			"    base_url: https://api.openai.com/v1\n",
+	), 0o600); err != nil {
+		t.Fatalf("write config: %v", err)
+	}
+	cfg, err := LoadConfig(path)
+	if err != nil {
+		t.Fatalf("LoadConfig: %v", err)
+	}
+	byName := map[string]BackendConfig{}
+	for _, b := range cfg.Backends {
+		byName[b.Name] = b
+	}
+	// koboldcpp gets the global as idle_unload.
+	if got := byName["kobold"].IdleUnload; got != 30*time.Minute {
+		t.Fatalf("kobold IdleUnload = %v, want 30m", got)
+	}
+	// command backend gets the global as idle_stop.
+	if got := byName["vllm"].IdleStop; got != 30*time.Minute {
+		t.Fatalf("vllm IdleStop = %v, want 30m", got)
+	}
+	// per-backend idle_stop overrides the global.
+	if got := byName["custom"].IdleStop; got != time.Hour {
+		t.Fatalf("custom IdleStop = %v, want 1h (per-backend override)", got)
+	}
+	// remote openai (no command) is not a GPU backend and is unaffected.
+	if got := byName["cloud"].IdleStop; got != 0 {
+		t.Fatalf("cloud IdleStop = %v, want 0 (remote)", got)
+	}
+	if got := byName["cloud"].IdleUnload; got != 0 {
+		t.Fatalf("cloud IdleUnload = %v, want 0 (remote)", got)
 	}
 }
 
@@ -1100,5 +1222,322 @@ func TestJobAdminEndpoints(t *testing.T) {
 	rec = doRequest(t, r, "GET", "/admin/jobs/nope", "")
 	if rec.Code != 404 {
 		t.Fatalf("unknown job: status %d, want 404", rec.Code)
+	}
+}
+
+// --- mock llama.cpp server ---
+
+// mockLlamaCPP emulates a llama.cpp server. In router mode it serves the
+// native GET /models endpoint (every model with a status) plus the model
+// load/unload API; with noNativeModels set it omits /models to emulate
+// single-model mode (forcing the /v1/models fallback).
+type mockLlamaCPP struct {
+	mu              sync.Mutex
+	models          map[string]string // name -> status
+	noNativeModels  bool
+	loadCalls       []string
+	unloadCalls     []string
+}
+
+func (m *mockLlamaCPP) handler() http.Handler {
+	mux := http.NewServeMux()
+	mux.HandleFunc("/health", func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	})
+	mux.HandleFunc("/models", func(w http.ResponseWriter, r *http.Request) {
+		if m.noNativeModels {
+			http.NotFound(w, r)
+			return
+		}
+		m.mu.Lock()
+		data := make([]map[string]any, 0, len(m.models))
+		for name, status := range m.models {
+			data = append(data, map[string]any{
+				"id":     name,
+				"status": map[string]any{"value": status},
+			})
+		}
+		m.mu.Unlock()
+		json.NewEncoder(w).Encode(map[string]any{"data": data})
+	})
+	mux.HandleFunc("/models/load", func(w http.ResponseWriter, r *http.Request) {
+		var in struct {
+			Model string `json:"model"`
+		}
+		json.NewDecoder(r.Body).Decode(&in)
+		m.mu.Lock()
+		m.loadCalls = append(m.loadCalls, in.Model)
+		m.models[in.Model] = "loaded"
+		m.mu.Unlock()
+		json.NewEncoder(w).Encode(map[string]any{"success": true})
+	})
+	mux.HandleFunc("/models/unload", func(w http.ResponseWriter, r *http.Request) {
+		var in struct {
+			Model string `json:"model"`
+		}
+		json.NewDecoder(r.Body).Decode(&in)
+		m.mu.Lock()
+		m.unloadCalls = append(m.unloadCalls, in.Model)
+		m.models[in.Model] = "unloaded"
+		m.mu.Unlock()
+		json.NewEncoder(w).Encode(map[string]any{"success": true})
+	})
+	mux.HandleFunc("/v1/models", func(w http.ResponseWriter, _ *http.Request) {
+		m.mu.Lock()
+		data := make([]map[string]any, 0, len(m.models))
+		for name := range m.models {
+			data = append(data, map[string]any{"id": name})
+		}
+		m.mu.Unlock()
+		json.NewEncoder(w).Encode(map[string]any{"data": data})
+	})
+	mux.HandleFunc("/v1/chat/completions", func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			Model string `json:"model"`
+		}
+		json.NewDecoder(r.Body).Decode(&req)
+		json.NewEncoder(w).Encode(map[string]any{
+			"choices": []map[string]any{{"message": map[string]any{"role": "assistant", "content": "hello from " + req.Model}}},
+		})
+	})
+	return mux
+}
+
+func TestLlamaCPPDiscoverRouterMode(t *testing.T) {
+	mock := &mockLlamaCPP{models: map[string]string{
+		"ggml-org/gemma-3-4b-it-GGUF:Q4_K_M": "loaded",
+		"Qwen3-8B-Q4_K_M.gguf":               "unloaded",
+	}}
+	srv := httptest.NewServer(mock.handler())
+	defer srv.Close()
+
+	cfg := &Config{Backends: []BackendConfig{{Name: "llama", Type: "llamacpp", BaseURL: srv.URL}}}
+	r := NewRouter(cfg)
+	l := r.backends["llama"].(*LlamaCPP)
+	if err := l.Discover(context.Background()); err != nil {
+		t.Fatalf("discover: %v", err)
+	}
+
+	// Both models are listed (loaded and unloaded), so an unloaded model can
+	// be requested (the server loads it on demand).
+	if got := len(l.Models()); got != 2 {
+		t.Fatalf("models = %d, want 2", got)
+	}
+	// Per-model status is tracked from the native endpoint.
+	status := l.ModelStatuses()
+	if status["ggml-org/gemma-3-4b-it-GGUF:Q4_K_M"] != "loaded" {
+		t.Fatalf("status[gemma] = %q, want loaded", status["ggml-org/gemma-3-4b-it-GGUF:Q4_K_M"])
+	}
+	if status["Qwen3-8B-Q4_K_M.gguf"] != "unloaded" {
+		t.Fatalf("status[qwen] = %q, want unloaded", status["Qwen3-8B-Q4_K_M.gguf"])
+	}
+}
+
+func TestLlamaCPPDiscoverFallbackToV1Models(t *testing.T) {
+	// Single-model mode: no native /models endpoint, so discovery falls back
+	// to the OpenAI /v1/models endpoint (no per-model status).
+	mock := &mockLlamaCPP{models: map[string]string{"single-model": "loaded"}, noNativeModels: true}
+	srv := httptest.NewServer(mock.handler())
+	defer srv.Close()
+
+	cfg := &Config{Backends: []BackendConfig{{Name: "llama", Type: "llamacpp", BaseURL: srv.URL}}}
+	r := NewRouter(cfg)
+	l := r.backends["llama"].(*LlamaCPP)
+	if err := l.Discover(context.Background()); err != nil {
+		t.Fatalf("discover: %v", err)
+	}
+	models := l.Models()
+	if len(models) != 1 || models[0].Name != "single-model" {
+		t.Fatalf("models = %v, want [single-model]", models)
+	}
+	if got := len(l.ModelStatuses()); got != 0 {
+		t.Fatalf("status = %v, want empty (OpenAI fallback has no status)", l.ModelStatuses())
+	}
+}
+
+func TestLlamaCPPResolveSlashName(t *testing.T) {
+	mock := &mockLlamaCPP{models: map[string]string{
+		"ggml-org/gemma-3-4b-it-GGUF:Q4_K_M": "loaded",
+	}}
+	srv := httptest.NewServer(mock.handler())
+	defer srv.Close()
+
+	cfg := &Config{Backends: []BackendConfig{{Name: "llama", Type: "llamacpp", BaseURL: srv.URL}}}
+	r := NewRouter(cfg)
+	if err := r.backends["llama"].Discover(context.Background()); err != nil {
+		t.Fatalf("discover: %v", err)
+	}
+
+	// A bare name containing "/" is not misread as "backend/model": the
+	// prefix "ggml-org" is not a backend, so it resolves as a bare name.
+	b, model, err := r.Resolve("ggml-org/gemma-3-4b-it-GGUF:Q4_K_M")
+	if err != nil {
+		t.Fatalf("resolve bare slash name: %v", err)
+	}
+	if b.Name() != "llama" || model != "ggml-org/gemma-3-4b-it-GGUF:Q4_K_M" {
+		t.Fatalf("resolved %s/%s, want llama/ggml-org/...", b.Name(), model)
+	}
+
+	// The explicit "backend/model" form also works (the prefix "llama" is a
+	// known backend).
+	b, model, err = r.Resolve("llama/ggml-org/gemma-3-4b-it-GGUF:Q4_K_M")
+	if err != nil {
+		t.Fatalf("resolve backend/model: %v", err)
+	}
+	if b.Name() != "llama" || model != "ggml-org/gemma-3-4b-it-GGUF:Q4_K_M" {
+		t.Fatalf("resolved %s/%s, want llama/ggml-org/...", b.Name(), model)
+	}
+}
+
+func TestLlamaCPPForwardSlashName(t *testing.T) {
+	mock := &mockLlamaCPP{models: map[string]string{
+		"ggml-org/gemma-3-4b-it-GGUF:Q4_K_M": "loaded",
+	}}
+	srv := httptest.NewServer(mock.handler())
+	defer srv.Close()
+
+	cfg := &Config{Backends: []BackendConfig{{Name: "llama", Type: "llamacpp", BaseURL: srv.URL}}}
+	r := NewRouter(cfg)
+	if err := r.backends["llama"].Discover(context.Background()); err != nil {
+		t.Fatalf("discover: %v", err)
+	}
+
+	// A request carrying the slash name is routed to the llama backend and
+	// forwarded with the name intact (the server routes by it).
+	rec := doRequest(t, r, "POST", "/v1/chat/completions",
+		`{"model":"ggml-org/gemma-3-4b-it-GGUF:Q4_K_M","messages":[{"role":"user","content":"hi"}]}`)
+	if rec.Code != 200 {
+		t.Fatalf("chat: status %d: %s", rec.Code, rec.Body.String())
+	}
+	if !strings.Contains(rec.Body.String(), "hello from ggml-org/gemma-3-4b-it-GGUF:Q4_K_M") {
+		t.Fatalf("chat body: %s", rec.Body.String())
+	}
+}
+
+func TestLlamaCPPAdminModelManagement(t *testing.T) {
+	mock := &mockLlamaCPP{models: map[string]string{
+		"Qwen3-8B-Q4_K_M.gguf": "unloaded",
+	}}
+	srv := httptest.NewServer(mock.handler())
+	defer srv.Close()
+
+	cfg := &Config{Backends: []BackendConfig{{Name: "llama", Type: "llamacpp", BaseURL: srv.URL}}}
+	r := NewRouter(cfg)
+	if err := r.backends["llama"].Discover(context.Background()); err != nil {
+		t.Fatalf("discover: %v", err)
+	}
+
+	// List models with per-model status.
+	rec := doRequest(t, r, "GET", "/admin/backends/llama/models", "")
+	if rec.Code != 200 {
+		t.Fatalf("list: status %d: %s", rec.Code, rec.Body.String())
+	}
+	if !strings.Contains(rec.Body.String(), `"Qwen3-8B-Q4_K_M.gguf"`) {
+		t.Fatalf("list body missing model: %s", rec.Body.String())
+	}
+	if !strings.Contains(rec.Body.String(), `"unloaded"`) {
+		t.Fatalf("list body missing status: %s", rec.Body.String())
+	}
+
+	// Load a model (name in the JSON body, not the URL).
+	rec = doRequest(t, r, "POST", "/admin/backends/llama/models/load", `{"model":"Qwen3-8B-Q4_K_M.gguf"}`)
+	if rec.Code != 200 {
+		t.Fatalf("load: status %d: %s", rec.Code, rec.Body.String())
+	}
+	mock.mu.Lock()
+	loaded := mock.models["Qwen3-8B-Q4_K_M.gguf"]
+	mock.mu.Unlock()
+	if loaded != "loaded" {
+		t.Fatalf("model status = %q, want loaded", loaded)
+	}
+
+	// Unload a model.
+	rec = doRequest(t, r, "POST", "/admin/backends/llama/models/unload", `{"model":"Qwen3-8B-Q4_K_M.gguf"}`)
+	if rec.Code != 200 {
+		t.Fatalf("unload: status %d: %s", rec.Code, rec.Body.String())
+	}
+	mock.mu.Lock()
+	unloaded := mock.models["Qwen3-8B-Q4_K_M.gguf"]
+	mock.mu.Unlock()
+	if unloaded != "unloaded" {
+		t.Fatalf("model status = %q, want unloaded", unloaded)
+	}
+
+	// Reload refreshes the list.
+	rec = doRequest(t, r, "POST", "/admin/backends/llama/models/reload", "")
+	if rec.Code != 200 {
+		t.Fatalf("reload: status %d: %s", rec.Code, rec.Body.String())
+	}
+}
+
+func TestLlamaCPPAdminModelsNonLlama(t *testing.T) {
+	// The models sub-resource is llama.cpp-only; other types get a 400.
+	oa := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/v1/models" {
+			json.NewEncoder(w).Encode(map[string]any{"data": []map[string]any{{"id": "m1"}}})
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	defer oa.Close()
+
+	cfg := &Config{Backends: []BackendConfig{{Name: "cloud", Type: "openai", BaseURL: oa.URL + "/v1"}}}
+	r := NewRouter(cfg)
+	rec := doRequest(t, r, "GET", "/admin/backends/cloud/models", "")
+	if rec.Code != 400 {
+		t.Fatalf("non-llama models: status %d, want 400", rec.Code)
+	}
+}
+
+func TestLlamaCPPGPUAttachedNoOp(t *testing.T) {
+	// A fresh attached llama.cpp backend (no discovery yet) reports inactive;
+	// FreeGPU is a no-op when nothing is loaded.
+	l := NewLlamaCPP(BackendConfig{Name: "x", Type: "llamacpp", BaseURL: "http://127.0.0.1:1"})
+	if l.GPUActive() {
+		t.Fatalf("attached llamacpp GPUActive = true, want false")
+	}
+	if err := l.FreeGPU(context.Background()); err != nil {
+		t.Fatalf("attached llamacpp FreeGPU: %v", err)
+	}
+}
+
+func TestLlamaCPPFreeGPUUnloadsModels(t *testing.T) {
+	// idle_unload for llama.cpp: FreeGPU unloads every loaded model via the
+	// server's model API (the process stays up), freeing VRAM.
+	mock := &mockLlamaCPP{models: map[string]string{
+		"model-a": "loaded",
+		"model-b": "loaded",
+		"model-c": "unloaded",
+	}}
+	srv := httptest.NewServer(mock.handler())
+	defer srv.Close()
+
+	cfg := &Config{Backends: []BackendConfig{{Name: "llama", Type: "llamacpp", BaseURL: srv.URL}}}
+	r := NewRouter(cfg)
+	l := r.backends["llama"].(*LlamaCPP)
+	if err := l.Discover(context.Background()); err != nil {
+		t.Fatalf("discover: %v", err)
+	}
+
+	// A loaded model -> active.
+	if !l.GPUActive() {
+		t.Fatalf("GPUActive = false, want true (models loaded)")
+	}
+
+	if err := l.FreeGPU(context.Background()); err != nil {
+		t.Fatalf("free GPU: %v", err)
+	}
+
+	// The loaded models are unloaded (the process stays up).
+	mock.mu.Lock()
+	a, b := mock.models["model-a"], mock.models["model-b"]
+	mock.mu.Unlock()
+	if a != "unloaded" || b != "unloaded" {
+		t.Fatalf("models after free: a=%q b=%q, want unloaded", a, b)
+	}
+
+	// No loaded models remain -> not active.
+	if l.GPUActive() {
+		t.Fatalf("GPUActive = true, want false (no models loaded)")
 	}
 }

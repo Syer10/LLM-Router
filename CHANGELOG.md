@@ -4,6 +4,28 @@ All notable changes to this project are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+
+- **`llamacpp` backend type** — wraps one `llama-server` process (single-model or router mode). Discovery uses the server's native `GET /models` (every model with its status in router mode), falling back to the OpenAI `GET /v1/models` endpoint. The server manages its own models; the router stays a pure proxy. `base_url` is the server root (no `/v1`); the default health path is `/health`.
+- **`idle_unload` for llamacpp** — after idle time the router unloads the loaded model(s) via the server's model API (frees VRAM, the process stays up and warm), the same stance as koboldcpp. `idle_stop` (owned) still stops the process.
+- **llama.cpp model management via the admin API** — `GET /admin/backends/{name}/models` (list with per-model status), `POST .../models/load`, `POST .../models/unload`, and `POST .../models/reload`, which call the server's own model API.
+- **Bare model names containing `/`** — a name is treated as `backend/model` only when the part before the first `/` is a known backend, so llama.cpp names like `ggml-org/gemma-3-4b-it-GGUF:Q4_K_M` resolve as bare names (the explicit `backend/name` form still works).
+
+### Changed
+
+- **BREAKING**: `admin_key` (koboldcpp) is renamed to `api_key` — one key field for all backends. For koboldcpp it authenticates both the admin API and the OpenAI endpoints (it must be the server's `--password`/`--adminpassword` when set).
+- `UsesGPU` now treats `llamacpp` as a GPU backend by locality (like koboldcpp). A llamacpp backend is active while a model is loaded (not merely while the process runs), so `idle_unload` and GPU arbitration key off loaded models.
+
+### Tests
+
+- llama.cpp discovery (router mode with status, single-model fallback), slash-name resolution and forwarding, admin model management, `FreeGPU` unloading loaded models, and GPU locality.
+
+### Docs
+
+- `README.md` and `config.example.yaml`: documented the `llamacpp` type, its admin endpoints, and slash-name resolution.
+
 ## [1.1.0] - 2026-11-23
 
 ### Added

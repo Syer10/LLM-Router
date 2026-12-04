@@ -150,8 +150,8 @@ func (k *KoboldCPP) adminReq(ctx context.Context, method, path string, body any)
 		return nil, err
 	}
 	req.Header.Set("Content-Type", "application/json")
-	if k.cfg.AdminKey != "" {
-		req.Header.Set("Authorization", "Bearer "+k.cfg.AdminKey)
+	if k.cfg.APIKey != "" {
+		req.Header.Set("Authorization", "Bearer "+k.cfg.APIKey)
 	}
 	return k.adminClient.Do(req)
 }
@@ -160,10 +160,16 @@ func (k *KoboldCPP) adminReq(ctx context.Context, method, path string, body any)
 // --password is set and the Bearer token is missing or invalid.
 const protectedModelSentinel = "koboldcpp/protected-model"
 
+// inactiveModelSentinel is what koboldcpp reports from /api/v1/model (200)
+// when no model is loaded. Treating it as a loaded model named "inactive"
+// would make the idle loop unload an already-unloaded backend forever.
+const inactiveModelSentinel = "inactive"
+
 // currentModel reports whether a model is loaded and, best-effort, its name.
-// A non-200, an empty model name, or a connection error means "not loaded /
-// not reachable". The name comes from the "result" field (the documented
-// shape of /api/v1/model); "id" is accepted as a fallback.
+// A non-200, an empty model name, the "inactive" sentinel, or a connection
+// error means "not loaded / not reachable". The name comes from the "result"
+// field (the documented shape of /api/v1/model); "id" is accepted as a
+// fallback.
 func (k *KoboldCPP) currentModel(ctx context.Context) (loaded bool, name string, err error) {
 	resp, err := k.adminReq(ctx, http.MethodGet, "/api/v1/model", nil)
 	if err != nil {
@@ -183,7 +189,7 @@ func (k *KoboldCPP) currentModel(ctx context.Context) (loaded bool, name string,
 		if name == "" {
 			name = info.ID
 		}
-		if name == "" {
+		if name == "" || name == inactiveModelSentinel {
 			return false, "", nil
 		}
 		return true, name, nil
@@ -219,8 +225,8 @@ func (k *KoboldCPP) openAIModelNames(ctx context.Context) ([]string, error) {
 	if err != nil {
 		return nil, err
 	}
-	if k.cfg.AdminKey != "" {
-		req.Header.Set("Authorization", "Bearer "+k.cfg.AdminKey)
+	if k.cfg.APIKey != "" {
+		req.Header.Set("Authorization", "Bearer "+k.cfg.APIKey)
 	}
 	resp, err := k.adminClient.Do(req)
 	if err != nil {
@@ -329,7 +335,7 @@ func (k *KoboldCPP) EnsureLoaded(ctx context.Context, model string) error {
 		k.stateMu.Lock()
 		if name == protectedModelSentinel && !k.protectedWarned {
 			k.protectedWarned = true
-			log.Printf("[%s] koboldcpp reports %q: set admin_key to the server password to track the real model name", k.cfg.Name, protectedModelSentinel)
+			log.Printf("[%s] koboldcpp reports %q: set api_key to the server password to track the real model name", k.cfg.Name, protectedModelSentinel)
 		}
 		k.loadedModel = name
 		k.state = StateReady
@@ -392,8 +398,8 @@ func (k *KoboldCPP) Forward(ctx context.Context, method, subpath string, body []
 		return nil, err
 	}
 	copyRequestHeaders(req, headers)
-	if k.cfg.AdminKey != "" {
-		req.Header.Set("Authorization", "Bearer "+k.cfg.AdminKey)
+	if k.cfg.APIKey != "" {
+		req.Header.Set("Authorization", "Bearer "+k.cfg.APIKey)
 	}
 	return k.proxyClient.Do(req)
 }
