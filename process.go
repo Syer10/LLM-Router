@@ -159,13 +159,17 @@ func (p *ProcessManager) Start(ctx context.Context) error {
 		return fmt.Errorf("starting process: %w", err)
 	}
 	p.cmd = cmd
-	p.dead = make(chan struct{})
+	// Capture the channel in a local: the wait goroutine must close this
+	// Start's channel, not whatever p.dead holds by the time the process
+	// exits (a restart may have replaced it already).
+	dead := make(chan struct{})
+	p.dead = dead
 	p.startedAt = time.Now()
 	p.mu.Unlock()
 
 	go func() {
 		err := cmd.Wait()
-		close(p.dead)
+		close(dead)
 		log.Printf("[%s] process (pid %d) exited: %v", p.name, cmd.Process.Pid, err)
 		p.setState(StateStopped)
 	}()
