@@ -101,8 +101,9 @@ func (r *Router) handleModelRetrieve(w http.ResponseWriter, req *http.Request, s
 	}
 	// A read should not start a backend — that is a heavy side effect (it
 	// loads a model into VRAM). If an owned backend isn't running, say so
-	// clearly rather than 502ing from Forward.
-	if r.cfgs[b.Name()].Command != "" && b.PID() == 0 {
+	// clearly rather than 502ing from Forward. State, not PID: a dead process
+	// keeps its PID record until Stop.
+	if r.cfgs[b.Name()].Command != "" && b.State() == StateStopped {
 		writeOpenAIError(w, http.StatusServiceUnavailable,
 			fmt.Sprintf("backend %s is not running; start it via /admin/backends/%s/start", b.Name(), b.Name()))
 		return

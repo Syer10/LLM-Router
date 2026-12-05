@@ -30,6 +30,15 @@ The local GPU is a shared resource. A backend is a GPU backend by locality (`Bac
 - **Jobs need the GPU to be freeable to ever run** — `idle_unload`/`idle_stop` (or a manual free) is what frees the VRAM.
 - **A preempted job is not resumed**: LLM traffic (and any GPU model load) kills a running job first.
 
+## Down detection and recovery
+
+A backend that goes down is noticed as it happens and re-checked until it returns (`healthLoop`, `lifecycle.go`; cadence `health_interval`, default 15s):
+
+- **A failed `Forward` marks the backend `StateUnhealthy`** — unless `ctx.Err() != nil`: a canceled request is the client leaving, not the backend failing.
+- **An owned process that dies on its own marks the backend `StateStopped` immediately**, via the `ProcessManager.OnExit` hook (`process.go`). The hook fires only when `p.cmd == cmd` in the wait goroutine: a deliberate `Stop` clears `cmd` first, and a newer `Start` replaces it, so neither counts as an unexpected death.
+- **The health loop re-discovers only `StateUnhealthy` backends** and logs only the recovery transition. It never starts processes: `StateStopped` means stopped by design (never started, idle-stopped, or dead) and comes back on the next request (`EnsureLoaded`) or via the admin API — a timer-driven auto-restart would fight GPU arbitration and crash-loop broken commands.
+- **`GPUActive` keys off liveness, not the PID record** (`pm.Alive()`, not `PID() != 0`): a dead process keeps its PID until `Stop` and must not count as holding VRAM, or it blocks jobs and other backends' loads forever.
+
 ## Gotchas (reasons behind non-obvious code)
 
 - **The loaded-model prefix is stripped.** Koboldcpp reports the loaded model by its GGUF name; the router adds it to the model list with the `koboldcpp/` prefix *removed*, because that prefix would collide with the `backend/model` syntax.

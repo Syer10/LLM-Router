@@ -60,6 +60,7 @@ func NewKoboldCPP(cfg BackendConfig, swapTimeout time.Duration) *KoboldCPP {
 	if cfg.Command != "" {
 		k.pm = NewProcessManager(cfg.Name, cfg.Command, cfg.WorkDir, cfg.Env,
 			cfg.BaseURL+cfg.HealthPath, cfg.StartTimeout)
+		k.pm.OnExit(func() { k.setState(StateStopped) })
 	}
 	return k
 }
@@ -422,6 +423,7 @@ func (k *KoboldCPP) FreeGPU(ctx context.Context) error {
 
 func (k *KoboldCPP) Forward(ctx context.Context, method, subpath string, body []byte, headers http.Header) (*http.Response, error) {
 	if k.pm != nil && !k.pm.Alive() {
+		k.setState(StateStopped)
 		return nil, fmt.Errorf("backend process is not running")
 	}
 	var rdr io.Reader
@@ -436,5 +438,14 @@ func (k *KoboldCPP) Forward(ctx context.Context, method, subpath string, body []
 	if k.cfg.APIKey != "" {
 		req.Header.Set("Authorization", "Bearer "+k.cfg.APIKey)
 	}
-	return k.proxyClient.Do(req)
+	resp, err := k.proxyClient.Do(req)
+	if err != nil {
+		// Unreachable: mark the backend down so the health loop re-checks it.
+		// A canceled context is the client leaving, not the backend failing.
+		if ctx.Err() == nil {
+			k.setState(StateUnhealthy)
+		}
+		return nil, err
+	}
+	return resp, nil
 }

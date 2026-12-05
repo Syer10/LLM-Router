@@ -10,6 +10,10 @@ listen: 127.0.0.1:4000
 
 # How often model lists are re-discovered from the backends.
 refresh_interval: 5m
+# How often a backend marked down (unreachable at startup, or dead while
+# serving) is re-checked, so it is picked up as soon as it answers again.
+# Defaults to 15s.
+health_interval: 15s
 # Legacy: the router no longer loads/swaps models (koboldcpp does), so this
 # is accepted but unused.
 swap_timeout: 15m

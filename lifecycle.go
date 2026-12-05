@@ -19,7 +19,8 @@ func (r *Router) DiscoverAll(ctx context.Context) {
 	}
 }
 
-// StartLoops launches the periodic discovery and idle-management loops.
+// StartLoops launches the periodic discovery, health-recheck, and
+// idle-management loops.
 func (r *Router) StartLoops(ctx context.Context) {
 	go func() {
 		t := time.NewTicker(r.cfg.RefreshInterval)
@@ -33,9 +34,40 @@ func (r *Router) StartLoops(ctx context.Context) {
 			}
 		}
 	}()
+	go r.healthLoop(ctx)
 	go r.idleLoop(ctx)
 	if r.jobs != nil {
 		r.jobs.start(ctx)
+	}
+}
+
+// healthLoop re-checks a backend marked unhealthy — unreachable at startup, or
+// dead while serving — every health_interval, so it is picked up as soon as it
+// answers again instead of waiting for the next refresh_interval tick. It only
+// re-discovers; it never starts a process. A stopped owned backend comes back
+// on the next request (EnsureLoaded) or via the admin API, exactly like one
+// stopped on purpose.
+func (r *Router) healthLoop(ctx context.Context) {
+	t := time.NewTicker(r.cfg.HealthInterval)
+	defer t.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-t.C:
+			for _, name := range r.order {
+				b := r.backends[name]
+				if b.State() != StateUnhealthy {
+					continue
+				}
+				if err := b.Discover(ctx); err != nil {
+					continue // still down; DiscoverAll keeps logging discovery errors
+				}
+				if s := b.State(); s == StateReady || s == StateUnloaded {
+					log.Printf("[%s] backend is up again (%s)", name, s)
+				}
+			}
+		}
 	}
 }
 

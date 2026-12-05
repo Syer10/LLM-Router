@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -1901,5 +1902,227 @@ func TestSharedAdminLoadFreesOtherGPU(t *testing.T) {
 	waitLoaded(t, mockA, "B.kcppt")
 	if v.PID() != 0 {
 		t.Fatalf("vllm still running (pid %d) after loading on kobold; want stopped", v.PID())
+	}
+}
+
+// --- down detection and recovery ---
+
+func TestUnhealthyBackendRecheckedUntilItRecovers(t *testing.T) {
+	// A backend that goes down (connection refused) is marked unhealthy by
+	// the failed Forward, and the health loop re-discovers it every
+	// health_interval until it answers again — no waiting for the next
+	// refresh_interval tick, and no manual intervention.
+	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasSuffix(r.URL.Path, "/models") {
+			json.NewEncoder(w).Encode(map[string]any{"data": []map[string]any{{"id": "m1"}}})
+			return
+		}
+		http.NotFound(w, r)
+	})
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	addr := ln.Addr().String()
+	srv := &http.Server{Handler: handler}
+	go srv.Serve(ln)
+
+	cfg := &Config{
+		Backends:       []BackendConfig{{Name: "srv", Type: "openai", BaseURL: "http://" + addr}},
+		HealthInterval: 20 * time.Millisecond,
+	}
+	r := NewRouter(cfg)
+	b := r.backends["srv"]
+	if err := b.Discover(context.Background()); err != nil {
+		t.Fatalf("discover: %v", err)
+	}
+	if b.State() != StateReady {
+		t.Fatalf("state = %s, want ready", b.State())
+	}
+
+	// The backend goes down: the failed Forward marks it unhealthy.
+	srv.Close()
+	if _, err := b.Forward(context.Background(), "GET", "/models", nil, nil); err == nil {
+		t.Fatalf("forward: expected an error against a closed server")
+	}
+	if b.State() != StateUnhealthy {
+		t.Fatalf("state = %s after failed forward, want unhealthy", b.State())
+	}
+
+	// It comes back on the same address; the health loop must notice.
+	ln2, err := net.Listen("tcp", addr)
+	if err != nil {
+		t.Fatalf("relisten: %v", err)
+	}
+	srv2 := &http.Server{Handler: handler}
+	go srv2.Serve(ln2)
+	defer srv2.Close()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go r.healthLoop(ctx)
+
+	deadline := time.Now().Add(2 * time.Second)
+	for b.State() != StateReady && time.Now().Before(deadline) {
+		time.Sleep(20 * time.Millisecond)
+	}
+	if b.State() != StateReady {
+		t.Fatalf("state = %s after recovery, want ready", b.State())
+	}
+	found := false
+	for _, m := range b.Models() {
+		if m.Name == "m1" {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("models not refreshed after recovery: %v", b.Models())
+	}
+}
+
+func TestClientCancelDoesNotMarkBackendDown(t *testing.T) {
+	// A canceled request is the client leaving, not the backend failing:
+	// the backend must stay ready.
+	block := make(chan struct{})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/v1/models" {
+			json.NewEncoder(w).Encode(map[string]any{"data": []map[string]any{{"id": "m1"}}})
+			return
+		}
+		<-block
+	}))
+	defer srv.Close()
+	defer close(block) // release the blocked handler before the server closes
+
+	cfg := &Config{Backends: []BackendConfig{{Name: "srv", Type: "openai", BaseURL: srv.URL + "/v1"}}}
+	r := NewRouter(cfg)
+	b := r.backends["srv"]
+	if err := b.Discover(context.Background()); err != nil {
+		t.Fatalf("discover: %v", err)
+	}
+	if b.State() != StateReady {
+		t.Fatalf("state = %s, want ready", b.State())
+	}
+
+	cctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() {
+		_, err := b.Forward(cctx, "POST", "/chat/completions", []byte(`{}`), nil)
+		done <- err
+	}()
+	time.Sleep(50 * time.Millisecond) // let the request reach the blocked handler
+	cancel()
+	if err := <-done; err == nil {
+		t.Fatalf("forward: expected an error after cancel")
+	}
+	if b.State() != StateReady {
+		t.Fatalf("state = %s after client cancel, want ready (cancel is not a backend failure)", b.State())
+	}
+}
+
+func TestOwnedProcessDeathMarksStopped(t *testing.T) {
+	// An owned process that dies on its own is reflected at once (StateStopped
+	// via the OnExit hook), and a dead process must not count as holding the
+	// GPU — it keeps its PID record until Stop.
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srv.Close()
+
+	cfg := &Config{Backends: []BackendConfig{{
+		Name:         "vllm",
+		Type:         "openai",
+		BaseURL:      srv.URL,
+		Command:      "sleep 1",
+		HealthPath:   "/v1/models",
+		StartTimeout: 10 * time.Second,
+	}}}
+	r := NewRouter(cfg)
+	b := r.backends["vllm"]
+	if err := b.EnsureLoaded(context.Background(), "m1"); err != nil {
+		t.Fatalf("ensure loaded: %v", err)
+	}
+	if b.State() != StateReady {
+		t.Fatalf("state = %s, want ready", b.State())
+	}
+	if !b.GPUActive() {
+		t.Fatalf("GPUActive = false while the process is running")
+	}
+
+	// The process exits on its own; the backend must notice without a
+	// discovery round-trip.
+	deadline := time.Now().Add(5 * time.Second)
+	for b.State() != StateStopped && time.Now().Before(deadline) {
+		time.Sleep(20 * time.Millisecond)
+	}
+	if b.State() != StateStopped {
+		t.Fatalf("state = %s after process death, want stopped", b.State())
+	}
+	if b.GPUActive() {
+		t.Fatalf("GPUActive = true for a dead process; a dead process holds no VRAM")
+	}
+}
+
+func TestHealthLoopLeavesHealthyBackendsAlone(t *testing.T) {
+	// The health loop only re-checks unhealthy backends: a healthy one must
+	// not be probed every tick (that is refresh_interval's job).
+	var mu sync.Mutex
+	probes := 0
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		probes++
+		mu.Unlock()
+		json.NewEncoder(w).Encode(map[string]any{"data": []map[string]any{{"id": "m1"}}})
+	}))
+	defer srv.Close()
+
+	cfg := &Config{
+		Backends:       []BackendConfig{{Name: "srv", Type: "openai", BaseURL: srv.URL}},
+		HealthInterval: 20 * time.Millisecond,
+	}
+	r := NewRouter(cfg)
+	if err := r.backends["srv"].Discover(context.Background()); err != nil {
+		t.Fatalf("discover: %v", err)
+	}
+	mu.Lock()
+	before := probes
+	mu.Unlock()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go r.healthLoop(ctx)
+	time.Sleep(150 * time.Millisecond) // several health ticks
+
+	mu.Lock()
+	after := probes
+	mu.Unlock()
+	if after != before {
+		t.Fatalf("health loop probed a healthy backend (%d -> %d)", before, after)
+	}
+}
+
+func TestHealthIntervalDefault(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "config.yaml")
+	if err := os.WriteFile(path, []byte("listen: 127.0.0.1:4000\n"), 0o600); err != nil {
+		t.Fatalf("write config: %v", err)
+	}
+	cfg, err := LoadConfig(path)
+	if err != nil {
+		t.Fatalf("load config: %v", err)
+	}
+	if cfg.HealthInterval != 15*time.Second {
+		t.Fatalf("default health_interval = %s, want 15s", cfg.HealthInterval)
+	}
+
+	if err := os.WriteFile(path, []byte("listen: 127.0.0.1:4000\nhealth_interval: 45s\n"), 0o600); err != nil {
+		t.Fatalf("write config: %v", err)
+	}
+	cfg, err = LoadConfig(path)
+	if err != nil {
+		t.Fatalf("load config: %v", err)
+	}
+	if cfg.HealthInterval != 45*time.Second {
+		t.Fatalf("explicit health_interval = %s, want 45s", cfg.HealthInterval)
 	}
 }

@@ -59,6 +59,7 @@ See [config.example.yaml](config.example.yaml). `${VAR}` references are expanded
 ```yaml
 listen: 127.0.0.1:4000
 refresh_interval: 5m     # model re-discovery period
+health_interval: 15s     # re-check cadence for backends marked down (see below)
 swap_timeout: 15m        # legacy, unused (koboldcpp loads models itself)
 max_body_bytes: 104857600  # request-body cap in bytes (default 100 MiB); 413 above it
 idle_unload: 30m         # global: free the GPU after this idle time (see below)
@@ -246,6 +247,15 @@ Notes:
 | `timeout` | no | max run time; the run is killed after this (0 = no limit) |
 | `on_busy` | no | `defer` (default) or `skip` — behavior when the GPU is busy at the scheduled time |
 | `max_wait` | no | with `defer`, how long to wait for the GPU before skipping (0 = wait forever) |
+
+## Down detection and recovery
+
+The router notices when a backend goes down and keeps checking it, so a backend that comes back is picked up automatically:
+
+- **Marked down as it happens.** A failed request (connection refused, reset, timeout) marks the backend `unhealthy` — unless the client canceled the request, which is the client leaving, not the backend failing. An owned process that dies on its own marks the backend `stopped` immediately, without waiting for the next discovery.
+- **Re-checked every `health_interval`** (default 15s). A backend marked `unhealthy` is re-discovered on that cadence until it answers again; the router logs `backend is up again` and routes to it as usual. Healthy backends are not probed on this cadence — that is `refresh_interval`'s job.
+- **The health loop never starts processes.** A backend stopped on purpose (never started, or stopped by `idle_stop` / the admin API) stays `stopped` and comes back on the next request (`EnsureLoaded`) or via the admin API — exactly like before. A timer-driven auto-restart would fight GPU arbitration and crash-loop broken commands.
+- **A dead process does not hold the GPU.** `GPUActive` keys off liveness, not the PID record: a dead owned process stops blocking jobs and other backends' model loads right away.
 
 ## Admin API
 

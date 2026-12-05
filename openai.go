@@ -38,6 +38,7 @@ func NewOpenAIBackend(cfg BackendConfig) *OpenAIBackend {
 	if cfg.Command != "" {
 		o.pm = NewProcessManager(cfg.Name, cfg.Command, cfg.WorkDir, cfg.Env,
 			cfg.BaseURL+cfg.HealthPath, cfg.StartTimeout)
+		o.pm.OnExit(func() { o.setState(StateStopped) })
 	}
 	return o
 }
@@ -175,13 +176,14 @@ func (o *OpenAIBackend) EnsureLoaded(ctx context.Context, model string) error {
 }
 
 // GPUActive reports whether the owned process is running (its model is in
-// VRAM). Attached backends are not tracked, so they report false — the router
-// cannot see or free them.
+// VRAM). Alive, not "has a PID": a dead process keeps its PID record until
+// Stop, and must not count as holding VRAM. Attached backends are not tracked,
+// so they report false — the router cannot see or free them.
 func (o *OpenAIBackend) GPUActive() bool {
 	if o.pm == nil {
 		return false
 	}
-	return o.PID() != 0
+	return o.pm.Alive()
 }
 
 // FreeGPU stops the owned process, freeing VRAM. Attached backends are left
@@ -193,6 +195,7 @@ func (o *OpenAIBackend) FreeGPU(ctx context.Context) error {
 
 func (o *OpenAIBackend) Forward(ctx context.Context, method, subpath string, body []byte, headers http.Header) (*http.Response, error) {
 	if o.pm != nil && !o.pm.Alive() {
+		o.setState(StateStopped)
 		return nil, fmt.Errorf("backend process is not running")
 	}
 	var rdr io.Reader
@@ -207,5 +210,14 @@ func (o *OpenAIBackend) Forward(ctx context.Context, method, subpath string, bod
 	if o.cfg.APIKey != "" {
 		req.Header.Set("Authorization", "Bearer "+o.cfg.APIKey)
 	}
-	return (&http.Client{}).Do(req)
+	resp, err := (&http.Client{}).Do(req)
+	if err != nil {
+		// Unreachable: mark the backend down so the health loop re-checks it.
+		// A canceled context is the client leaving, not the backend failing.
+		if ctx.Err() == nil {
+			o.setState(StateUnhealthy)
+		}
+		return nil, err
+	}
+	return resp, nil
 }

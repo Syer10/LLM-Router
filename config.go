@@ -23,6 +23,11 @@ type Config struct {
 	// keys (Authorization: Bearer <key> or x-api-key: <key>). /health stays open.
 	APIKeys         []string          `yaml:"api_keys"`
 	RefreshInterval time.Duration     `yaml:"refresh_interval"` // model re-discovery period
+	// HealthInterval is how often the router re-checks a backend marked
+	// unhealthy (unreachable at startup, or dead while serving), so it is
+	// picked up as soon as it answers again instead of waiting for the next
+	// refresh_interval tick. Defaults to 15s.
+	HealthInterval  time.Duration `yaml:"health_interval"`
 	SwapTimeout     time.Duration     `yaml:"swap_timeout"`
 	// MaxBodyBytes caps the size of a single request body (memory-exhaustion
 	// DoS guard). Defaults to 100 MiB when unset.
@@ -118,6 +123,9 @@ func LoadConfig(path string) (*Config, error) {
 	}
 	if cfg.RefreshInterval == 0 {
 		cfg.RefreshInterval = 5 * time.Minute
+	}
+	if cfg.HealthInterval <= 0 {
+		cfg.HealthInterval = 15 * time.Second
 	}
 	if cfg.SwapTimeout == 0 {
 		cfg.SwapTimeout = 15 * time.Minute

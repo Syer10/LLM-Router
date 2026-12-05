@@ -4,6 +4,16 @@ All notable changes to this project are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+
+- **Down detection with periodic re-checking** — a backend that goes down (unreachable at startup, or dead while serving) is marked `unhealthy` as it happens and re-checked every `health_interval` (new config knob, default 15s) until it answers again; the router logs `backend is up again` and routes to it. An owned process that dies on its own marks the backend `stopped` immediately. The health loop never starts processes — a backend stopped on purpose still comes back on the next request or via the admin API.
+
+### Fixed
+
+- **A dead owned process no longer holds the GPU** — `GPUActive` keys off process liveness instead of the PID record, which persists until an explicit stop. A crashed process was blocking jobs and other backends' model loads forever.
+
 ## [1.3.1] - 2026-12-05
 
 ### Fixed

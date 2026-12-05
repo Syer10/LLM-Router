@@ -65,6 +65,7 @@ type ProcessManager struct {
 	dead      chan struct{} // closed when the process exits
 	logs      *logBuffer
 	startedAt time.Time
+	onExit    func() // invoked when the process exits on its own
 
 	stateMu sync.RWMutex
 	state   State
@@ -170,8 +171,20 @@ func (p *ProcessManager) Start(ctx context.Context) error {
 	go func() {
 		err := cmd.Wait()
 		close(dead)
+		p.mu.Lock()
+		current := p.cmd == cmd
+		onExit := p.onExit
+		p.mu.Unlock()
+		if !current {
+			// Stopped on purpose (Stop clears the command) or already replaced
+			// by a newer Start: this exit is not news for the backend's state.
+			return
+		}
 		log.Printf("[%s] process (pid %d) exited: %v", p.name, cmd.Process.Pid, err)
 		p.setState(StateStopped)
+		if onExit != nil {
+			onExit()
+		}
 	}()
 
 	// Wait for health on a context bounded by startTimeout, independent of the
@@ -206,6 +219,17 @@ func (p *ProcessManager) Stop() {
 	if err := killProcessTree(cmd.Process.Pid); err != nil {
 		log.Printf("[%s] killing process tree: %v", p.name, err)
 	}
+}
+
+// OnExit registers fn, invoked when the supervised process exits on its own
+// (a crash, an OOM kill). A deliberate Stop clears the command first, and a
+// newer Start replaces it, so neither triggers the callback. Backends use it
+// to reflect an unexpected death at once instead of waiting for the next
+// discovery.
+func (p *ProcessManager) OnExit(fn func()) {
+	p.mu.Lock()
+	p.onExit = fn
+	p.mu.Unlock()
 }
 
 // waitForHealth polls the health URL until any HTTP response arrives

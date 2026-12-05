@@ -62,6 +62,7 @@ func NewLlamaCPP(cfg BackendConfig) *LlamaCPP {
 	if cfg.Command != "" {
 		l.pm = NewProcessManager(cfg.Name, cfg.Command, cfg.WorkDir, cfg.Env,
 			cfg.BaseURL+cfg.HealthPath, cfg.StartTimeout)
+		l.pm.OnExit(func() { l.setState(StateStopped) })
 	}
 	return l
 }
@@ -276,12 +277,13 @@ func (l *LlamaCPP) EnsureLoaded(ctx context.Context, model string) error {
 }
 
 // GPUActive reports whether the backend is consuming the local GPU's VRAM. A
-// stopped owned process is not active. With per-model status (router mode) it
+// dead owned process is not active (Alive, not "has a PID": a dead process
+// keeps its PID record until Stop). With per-model status (router mode) it
 // is active when a model is loaded or loading; without status (single-model
 // mode) the server's model is loaded whenever it is up, so a ready state
 // counts as active.
 func (l *LlamaCPP) GPUActive() bool {
-	if l.pm != nil && l.PID() == 0 {
+	if l.pm != nil && !l.pm.Alive() {
 		return false
 	}
 	l.stateMu.RLock()
@@ -316,6 +318,7 @@ func (l *LlamaCPP) FreeGPU(ctx context.Context) error {
 
 func (l *LlamaCPP) Forward(ctx context.Context, method, subpath string, body []byte, headers http.Header) (*http.Response, error) {
 	if l.pm != nil && !l.pm.Alive() {
+		l.setState(StateStopped)
 		return nil, fmt.Errorf("backend process is not running")
 	}
 	var rdr io.Reader
@@ -330,7 +333,16 @@ func (l *LlamaCPP) Forward(ctx context.Context, method, subpath string, body []b
 	if l.cfg.APIKey != "" {
 		req.Header.Set("Authorization", "Bearer "+l.cfg.APIKey)
 	}
-	return l.proxyClient.Do(req)
+	resp, err := l.proxyClient.Do(req)
+	if err != nil {
+		// Unreachable: mark the backend down so the health loop re-checks it.
+		// A canceled context is the client leaving, not the backend failing.
+		if ctx.Err() == nil {
+			l.setState(StateUnhealthy)
+		}
+		return nil, err
+	}
+	return resp, nil
 }
 
 // LoadModel asks the server to load a model (router mode). It is a no-op if
