@@ -766,6 +766,14 @@ func TestAuth(t *testing.T) {
 	if rec.Code != 401 {
 		t.Fatalf("admin post no key: status %d, want 401", rec.Code)
 	}
+	rec = doRequest(t, r, "POST", "/admin/load", `{"model":"A.kcppt"}`)
+	if rec.Code != 401 {
+		t.Fatalf("admin load no key: status %d, want 401", rec.Code)
+	}
+	rec = doRequest(t, r, "POST", "/admin/unload", `{"backend":"kobold"}`)
+	if rec.Code != 401 {
+		t.Fatalf("admin unload no key: status %d, want 401", rec.Code)
+	}
 }
 
 func TestSplitCommand(t *testing.T) {
@@ -1539,5 +1547,293 @@ func TestLlamaCPPFreeGPUUnloadsModels(t *testing.T) {
 	// No loaded models remain -> not active.
 	if l.GPUActive() {
 		t.Fatalf("GPUActive = true, want false (no models loaded)")
+	}
+}
+
+// --- shared admin load/unload (POST /admin/load, POST /admin/unload) ---
+
+// waitLoaded polls the mock until its loaded model equals want (or the
+// deadline passes). koboldcpp loads asynchronously, so the test must wait
+// for the backend to catch up with the issued request.
+func waitLoaded(t *testing.T, m *mockKCPP, want string) {
+	t.Helper()
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		m.mu.Lock()
+		got := m.loaded
+		m.mu.Unlock()
+		if got == want {
+			return
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	m.mu.Lock()
+	got := m.loaded
+	m.mu.Unlock()
+	t.Fatalf("mock loaded model = %q, want %q", got, want)
+}
+
+func TestSharedAdminLoadUnloadKoboldCPP(t *testing.T) {
+	mock := &mockKCPP{options: []string{"A.kcppt", "B.kcppt"}, reloadDelay: 100 * time.Millisecond}
+	srv := httptest.NewServer(mock.handler())
+	defer srv.Close()
+
+	cfg := &Config{
+		Backends: []BackendConfig{{Name: "kobold", Type: "koboldcpp", BaseURL: srv.URL}},
+		Aliases:  map[string]string{"a": "kobold/A.kcppt"},
+	}
+	r := NewRouter(cfg)
+	if err := r.backends["kobold"].Discover(context.Background()); err != nil {
+		t.Fatalf("discover: %v", err)
+	}
+
+	// Load by alias: resolves to kobold/A.kcppt and is loaded through the
+	// backend's admin API (reload_config).
+	rec := doRequest(t, r, "POST", "/admin/load", `{"model":"a"}`)
+	if rec.Code != 200 {
+		t.Fatalf("load: status %d: %s", rec.Code, rec.Body.String())
+	}
+	if !strings.Contains(rec.Body.String(), `"status":"loading"`) {
+		t.Fatalf("load body: %s", rec.Body.String())
+	}
+	waitLoaded(t, mock, "A.kcppt")
+
+	// Unload by model name: the admin API unloads it, the process stays up.
+	rec = doRequest(t, r, "POST", "/admin/unload", `{"model":"A.kcppt"}`)
+	if rec.Code != 200 {
+		t.Fatalf("unload: status %d: %s", rec.Code, rec.Body.String())
+	}
+	mock.mu.Lock()
+	loaded := mock.loaded
+	mock.mu.Unlock()
+	if loaded != "" {
+		t.Fatalf("mock still has model loaded: %q", loaded)
+	}
+
+	// Backend-level unload with nothing loaded is a no-op success.
+	rec = doRequest(t, r, "POST", "/admin/unload", `{"backend":"kobold"}`)
+	if rec.Code != 200 {
+		t.Fatalf("backend unload: status %d: %s", rec.Code, rec.Body.String())
+	}
+
+	// Backend-level load has no model to load -> 400.
+	rec = doRequest(t, r, "POST", "/admin/load", `{"backend":"kobold"}`)
+	if rec.Code != 400 {
+		t.Fatalf("backend load: status %d, want 400: %s", rec.Code, rec.Body.String())
+	}
+
+	// Unknown model -> 404; empty body -> 400; wrong method -> 405.
+	rec = doRequest(t, r, "POST", "/admin/load", `{"model":"nope.kcppt"}`)
+	if rec.Code != 404 {
+		t.Fatalf("unknown model: status %d, want 404", rec.Code)
+	}
+	rec = doRequest(t, r, "POST", "/admin/load", "")
+	if rec.Code != 400 {
+		t.Fatalf("empty body: status %d, want 400", rec.Code)
+	}
+	rec = doRequest(t, r, "GET", "/admin/load", "")
+	if rec.Code != 405 {
+		t.Fatalf("GET /admin/load: status %d, want 405", rec.Code)
+	}
+}
+
+func TestSharedAdminLoadUnloadLlamaCPP(t *testing.T) {
+	mock := &mockLlamaCPP{models: map[string]string{
+		"Qwen3-8B-Q4_K_M.gguf": "unloaded",
+		"model-b":              "loaded",
+	}}
+	srv := httptest.NewServer(mock.handler())
+	defer srv.Close()
+
+	cfg := &Config{
+		Backends: []BackendConfig{{Name: "llama", Type: "llamacpp", BaseURL: srv.URL}},
+		Aliases:  map[string]string{"qwen": "llama/Qwen3-8B-Q4_K_M.gguf"},
+	}
+	r := NewRouter(cfg)
+	if err := r.backends["llama"].Discover(context.Background()); err != nil {
+		t.Fatalf("discover: %v", err)
+	}
+
+	// Load by alias through the server's model API.
+	rec := doRequest(t, r, "POST", "/admin/load", `{"model":"qwen"}`)
+	if rec.Code != 200 {
+		t.Fatalf("load: status %d: %s", rec.Code, rec.Body.String())
+	}
+	if !strings.Contains(rec.Body.String(), `"status":"loaded"`) {
+		t.Fatalf("load body: %s", rec.Body.String())
+	}
+	mock.mu.Lock()
+	st := mock.models["Qwen3-8B-Q4_K_M.gguf"]
+	mock.mu.Unlock()
+	if st != "loaded" {
+		t.Fatalf("model status = %q, want loaded", st)
+	}
+
+	// Unload that model.
+	rec = doRequest(t, r, "POST", "/admin/unload", `{"model":"qwen"}`)
+	if rec.Code != 200 {
+		t.Fatalf("unload: status %d: %s", rec.Code, rec.Body.String())
+	}
+	mock.mu.Lock()
+	st = mock.models["Qwen3-8B-Q4_K_M.gguf"]
+	mock.mu.Unlock()
+	if st != "unloaded" {
+		t.Fatalf("model status = %q, want unloaded", st)
+	}
+
+	// Backend-level unload frees every loaded model (model-b), process stays up.
+	rec = doRequest(t, r, "POST", "/admin/unload", `{"backend":"llama"}`)
+	if rec.Code != 200 {
+		t.Fatalf("backend unload: status %d: %s", rec.Code, rec.Body.String())
+	}
+	mock.mu.Lock()
+	b := mock.models["model-b"]
+	mock.mu.Unlock()
+	if b != "unloaded" {
+		t.Fatalf("model-b status = %q, want unloaded", b)
+	}
+
+	// Backend-level load has no model to load -> 400.
+	rec = doRequest(t, r, "POST", "/admin/load", `{"backend":"llama"}`)
+	if rec.Code != 400 {
+		t.Fatalf("backend load: status %d, want 400: %s", rec.Code, rec.Body.String())
+	}
+}
+
+func TestSharedAdminLoadUnloadCommandBackend(t *testing.T) {
+	// The health/model endpoint the spawned process is checked against. Any
+	// HTTP response counts as "up", so the command itself need not serve it;
+	// `sleep` stands in for a real engine (the process is the model).
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		json.NewEncoder(w).Encode(map[string]any{"data": []map[string]any{{"id": "llama-70b"}}})
+	}))
+	defer srv.Close()
+
+	cfg := &Config{Backends: []BackendConfig{{
+		Name:        "vllm",
+		Type:        "openai",
+		BaseURL:     srv.URL,
+		Command:     "sleep 30",
+		HealthPath:  "/v1/models",
+		ExtraModels: []ExtraModel{{Name: "llama-70b"}},
+	}}}
+	cfg.Backends[0].StartTimeout = 10 * time.Second
+	r := NewRouter(cfg)
+	b := r.backends["vllm"]
+
+	// Load starts the process — for a command backend the process is the model.
+	rec := doRequest(t, r, "POST", "/admin/load", `{"model":"llama-70b"}`)
+	if rec.Code != 200 {
+		t.Fatalf("load: status %d: %s", rec.Code, rec.Body.String())
+	}
+	if !strings.Contains(rec.Body.String(), `"status":"started"`) {
+		t.Fatalf("load body: %s", rec.Body.String())
+	}
+	if b.PID() == 0 {
+		t.Fatalf("process not running after load")
+	}
+
+	// Unload stops the process.
+	rec = doRequest(t, r, "POST", "/admin/unload", `{"model":"llama-70b"}`)
+	if rec.Code != 200 {
+		t.Fatalf("unload: status %d: %s", rec.Code, rec.Body.String())
+	}
+	if !strings.Contains(rec.Body.String(), `"status":"stopped"`) {
+		t.Fatalf("unload body: %s", rec.Body.String())
+	}
+	if b.PID() != 0 {
+		t.Fatalf("process still running after unload (pid %d)", b.PID())
+	}
+
+	// Backend-level load/unload works too (no model needed: the process is it).
+	rec = doRequest(t, r, "POST", "/admin/load", `{"backend":"vllm"}`)
+	if rec.Code != 200 {
+		t.Fatalf("backend load: status %d: %s", rec.Code, rec.Body.String())
+	}
+	if b.PID() == 0 {
+		t.Fatalf("process not running after backend load")
+	}
+	rec = doRequest(t, r, "POST", "/admin/unload", `{"backend":"vllm"}`)
+	if rec.Code != 200 {
+		t.Fatalf("backend unload: status %d: %s", rec.Code, rec.Body.String())
+	}
+	if b.PID() != 0 {
+		t.Fatalf("process still running after backend unload (pid %d)", b.PID())
+	}
+}
+
+func TestSharedAdminLoadUnloadRemote(t *testing.T) {
+	// A remote backend (no command) has nothing local to load or unload.
+	oa := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/v1/models" {
+			json.NewEncoder(w).Encode(map[string]any{"data": []map[string]any{{"id": "m1"}}})
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	defer oa.Close()
+
+	cfg := &Config{Backends: []BackendConfig{{Name: "cloud", Type: "openai", BaseURL: oa.URL + "/v1"}}}
+	r := NewRouter(cfg)
+	if err := r.backends["cloud"].Discover(context.Background()); err != nil {
+		t.Fatalf("discover: %v", err)
+	}
+
+	rec := doRequest(t, r, "POST", "/admin/load", `{"model":"m1"}`)
+	if rec.Code != 400 {
+		t.Fatalf("remote load: status %d, want 400: %s", rec.Code, rec.Body.String())
+	}
+	rec = doRequest(t, r, "POST", "/admin/unload", `{"backend":"cloud"}`)
+	if rec.Code != 400 {
+		t.Fatalf("remote unload: status %d, want 400: %s", rec.Code, rec.Body.String())
+	}
+}
+
+func TestSharedAdminUnloadStoppedKoboldIsFast(t *testing.T) {
+	// An owned koboldcpp whose process is dead (or never started) has no
+	// reachable admin API: unloading must not hang against it — its VRAM is
+	// already gone with the process, so the call reports that instead.
+	mock := &mockKCPP{options: []string{"A.kcppt"}, reloadDelay: 10 * time.Millisecond}
+	srv := httptest.NewServer(mock.handler())
+	defer srv.Close()
+
+	cfg := &Config{Backends: []BackendConfig{{
+		Name:        "kobold",
+		Type:        "koboldcpp",
+		BaseURL:     srv.URL,
+		Command:     "sleep 30",
+		HealthPath:  "/api/admin/list_options",
+		ExtraModels: []ExtraModel{{Name: "A.kcppt"}},
+	}}}
+	cfg.Backends[0].StartTimeout = 10 * time.Second
+	r := NewRouter(cfg)
+	b := r.backends["kobold"]
+
+	// Load starts the process and loads the model through the mock.
+	rec := doRequest(t, r, "POST", "/admin/load", `{"model":"A.kcppt"}`)
+	if rec.Code != 200 {
+		t.Fatalf("load: status %d: %s", rec.Code, rec.Body.String())
+	}
+	waitLoaded(t, mock, "A.kcppt")
+	// Refresh the tracked loaded model while the process is alive (the
+	// periodic discovery would do this), so the unload sees a stale-but-set
+	// loadedModel after the process is gone.
+	if err := b.Discover(context.Background()); err != nil {
+		t.Fatalf("discover: %v", err)
+	}
+
+	// The process dies; its VRAM goes with it.
+	b.StopProcess()
+
+	start := time.Now()
+	rec = doRequest(t, r, "POST", "/admin/unload", `{"model":"A.kcppt"}`)
+	if rec.Code != 200 {
+		t.Fatalf("unload: status %d: %s", rec.Code, rec.Body.String())
+	}
+	if elapsed := time.Since(start); elapsed > 5*time.Second {
+		t.Fatalf("unload of a stopped backend took %s, want a fast no-op", elapsed)
+	}
+	if !strings.Contains(rec.Body.String(), `"status":"stopped"`) {
+		t.Fatalf("unload body: %s", rec.Body.String())
 	}
 }

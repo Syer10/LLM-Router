@@ -6,7 +6,9 @@ package main
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"strconv"
 	"strings"
@@ -19,8 +21,10 @@ import (
 //	GET  /admin/backends/{name}/logs        tail captured process logs
 //	POST /admin/backends/{name}/start       start the managed process
 //	POST /admin/backends/{name}/stop        kill the managed process
-//	POST /admin/backends/{name}/unload      unload the model (koboldcpp)
+//	POST /admin/backends/{name}/unload      free the GPU (unload model / stop owned process)
 //	POST /admin/backends/{name}/discover    re-discover models now
+//	POST /admin/load                        load a model / start a command backend (body {"model"} or {"backend"})
+//	POST /admin/unload                      unload a model / stop a command backend (body {"model"} or {"backend"})
 func (r *Router) HandleAdmin(w http.ResponseWriter, req *http.Request) {
 	if !r.authOK(req) {
 		writeJSON(w, http.StatusUnauthorized, map[string]any{"error": "invalid or missing API key"})
@@ -32,6 +36,16 @@ func (r *Router) HandleAdmin(w http.ResponseWriter, req *http.Request) {
 		r.handleAdminBackends(w, req, parts)
 	case "jobs":
 		r.handleAdminJobs(w, req, parts)
+	case "load", "unload":
+		if len(parts) > 1 {
+			http.Error(w, "not found", http.StatusNotFound)
+			return
+		}
+		if parts[0] == "load" {
+			r.handleAdminLoad(w, req)
+		} else {
+			r.handleAdminUnload(w, req)
+		}
 	default:
 		http.Error(w, "not found", http.StatusNotFound)
 	}
@@ -186,6 +200,212 @@ func modelFromBody(req *http.Request) (string, error) {
 		return "", fmt.Errorf("model is required")
 	}
 	return in.Model, nil
+}
+
+// adminNotFound marks a target-resolution error to report as 404 (unknown
+// model or backend) rather than 400 (malformed request).
+type adminNotFound struct{ msg string }
+
+func (e adminNotFound) Error() string { return e.msg }
+
+// adminTarget resolves the target of a shared load/unload request from its
+// JSON body: "model" resolves like request routing (alias -> backend/model
+// -> bare name); "backend" names a backend directly (whole-backend action).
+// At least one is required; "model" wins when both are given.
+func (r *Router) adminTarget(req *http.Request) (Backend, string, error) {
+	var in struct {
+		Model   string `json:"model"`
+		Backend string `json:"backend"`
+	}
+	if req.Body != nil {
+		if err := json.NewDecoder(req.Body).Decode(&in); err != nil && err != io.EOF {
+			return nil, "", fmt.Errorf("reading body: %w", err)
+		}
+	}
+	if in.Model != "" {
+		b, model, err := r.Resolve(in.Model)
+		if err != nil {
+			return nil, "", adminNotFound{err.Error()}
+		}
+		return b, model, nil
+	}
+	if in.Backend != "" {
+		b, ok := r.backends[in.Backend]
+		if !ok {
+			return nil, "", adminNotFound{"unknown backend " + in.Backend}
+		}
+		return b, "", nil
+	}
+	return nil, "", fmt.Errorf(`either "model" or "backend" is required`)
+}
+
+// writeTargetError reports an adminTarget failure: 404 for an unknown
+// model/backend, 400 otherwise.
+func writeTargetError(w http.ResponseWriter, err error) {
+	status := http.StatusBadRequest
+	var nf adminNotFound
+	if errors.As(err, &nf) {
+		status = http.StatusNotFound
+	}
+	writeJSON(w, status, map[string]any{"error": err.Error()})
+}
+
+// handleAdminLoad serves POST /admin/load, the shared model-load endpoint:
+// one uniform call across every backend type. The target comes from the body
+// ("model", resolved like request routing, or "backend"). What "load" means
+// per backend type:
+//
+//   - llamacpp:  the server's POST /models/load loads the model.
+//   - koboldcpp: the admin API (reload_config) loads the model.
+//   - command:   the process is started — for a command backend the process
+//     is the model.
+//   - remote:    400 — there is nothing local to load.
+//
+// The request path (/v1) is unchanged: it stays a pure proxy. This is an
+// operator action on the control plane; the backend does the loading.
+func (r *Router) handleAdminLoad(w http.ResponseWriter, req *http.Request) {
+	if req.Method != http.MethodPost {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	b, model, err := r.adminTarget(req)
+	if err != nil {
+		writeTargetError(w, err)
+		return
+	}
+	ctx := req.Context()
+	owned := r.cfgs[b.Name()].Command != ""
+
+	switch bb := b.(type) {
+	case *LlamaCPP:
+		if model == "" {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": `load requires a "model" for llamacpp backends (use /admin/backends/{name}/start to start the process)`})
+			return
+		}
+		if owned {
+			if err := bb.EnsureLoaded(ctx, ""); err != nil {
+				writeJSON(w, http.StatusBadGateway, map[string]any{"error": err.Error()})
+				return
+			}
+		}
+		if err := bb.LoadModel(ctx, model); err != nil {
+			writeJSON(w, http.StatusBadGateway, map[string]any{"error": err.Error()})
+			return
+		}
+		bb.Discover(ctx)
+		writeJSON(w, http.StatusOK, map[string]any{"backend": b.Name(), "model": model, "status": "loaded", "state": b.State().String()})
+
+	case *KoboldCPP:
+		if model == "" {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": `load requires a "model" for koboldcpp backends (use /admin/backends/{name}/start to start the process)`})
+			return
+		}
+		if owned {
+			if err := bb.EnsureLoaded(ctx, ""); err != nil {
+				writeJSON(w, http.StatusBadGateway, map[string]any{"error": err.Error()})
+				return
+			}
+		}
+		if err := bb.LoadModel(ctx, model); err != nil {
+			writeJSON(w, http.StatusBadGateway, map[string]any{"error": err.Error()})
+			return
+		}
+		// koboldcpp loads asynchronously: the request was accepted, the
+		// model appears in GET /admin/backends once it is up.
+		bb.Discover(ctx)
+		writeJSON(w, http.StatusOK, map[string]any{"backend": b.Name(), "model": model, "status": "loading", "state": b.State().String()})
+
+	case *OpenAIBackend:
+		if !owned {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": fmt.Sprintf("backend %s is remote (no command); there is nothing to load", b.Name())})
+			return
+		}
+		// The process is the model: starting it is the load.
+		if err := bb.EnsureLoaded(ctx, ""); err != nil {
+			writeJSON(w, http.StatusBadGateway, map[string]any{"error": err.Error()})
+			return
+		}
+		bb.Discover(ctx)
+		writeJSON(w, http.StatusOK, map[string]any{"backend": b.Name(), "model": model, "status": "started", "state": b.State().String()})
+
+	default:
+		writeJSON(w, http.StatusNotImplemented, map[string]any{"error": fmt.Sprintf("load is not supported for %q backends", b.Type())})
+	}
+}
+
+// handleAdminUnload serves POST /admin/unload, the shared model-unload
+// endpoint: one uniform call across every backend type. The target comes
+// from the body ("model" or "backend"). What "unload" means per backend type:
+//
+//   - llamacpp:  the server's model API unloads the named model — or every
+//     loaded model when no model is given; the process stays up.
+//   - koboldcpp: the admin API unloads the loaded model; the process stays up.
+//   - command:   the process is stopped — for a command backend the process
+//     is the model, so stopping it is what frees the GPU.
+//   - remote:    400 — there is nothing local to unload.
+func (r *Router) handleAdminUnload(w http.ResponseWriter, req *http.Request) {
+	if req.Method != http.MethodPost {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	b, model, err := r.adminTarget(req)
+	if err != nil {
+		writeTargetError(w, err)
+		return
+	}
+	ctx := req.Context()
+	owned := r.cfgs[b.Name()].Command != ""
+
+	switch bb := b.(type) {
+	case *LlamaCPP:
+		if model != "" {
+			if err := bb.UnloadModel(ctx, model); err != nil {
+				writeJSON(w, http.StatusBadGateway, map[string]any{"error": err.Error()})
+				return
+			}
+		} else {
+			// Backend-level: FreeGPU unloads every loaded model. Refresh
+			// first — it acts on the tracked per-model status.
+			bb.Discover(ctx)
+			if err := bb.FreeGPU(ctx); err != nil {
+				writeJSON(w, http.StatusBadGateway, map[string]any{"error": err.Error()})
+				return
+			}
+		}
+		bb.Discover(ctx)
+		writeJSON(w, http.StatusOK, map[string]any{"backend": b.Name(), "model": model, "status": "unloaded", "state": b.State().String()})
+
+	case *KoboldCPP:
+		// FreeGPU only acts on the model the router tracks as loaded, and
+		// it may have been loaded (or changed) since the last discovery —
+		// refresh first so the unload targets what is actually loaded.
+		b.Discover(ctx)
+		loaded := bb.LoadedModel()
+		if b.State() == StateStopped {
+			// The owned process is dead (or was never started): its VRAM is
+			// gone with it, and the admin API is unreachable — FreeGPU would
+			// only time out against it.
+			writeJSON(w, http.StatusOK, map[string]any{"backend": b.Name(), "model": loaded, "status": "stopped", "state": b.State().String()})
+			return
+		}
+		if err := bb.FreeGPU(ctx); err != nil {
+			writeJSON(w, http.StatusBadGateway, map[string]any{"error": err.Error()})
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"backend": b.Name(), "model": loaded, "status": "unloaded", "state": b.State().String()})
+
+	case *OpenAIBackend:
+		if !owned {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": fmt.Sprintf("backend %s is remote (no command); there is nothing to unload", b.Name())})
+			return
+		}
+		// The process is the model: stopping it frees the GPU.
+		bb.StopProcess()
+		writeJSON(w, http.StatusOK, map[string]any{"backend": b.Name(), "model": model, "status": "stopped", "state": b.State().String()})
+
+	default:
+		writeJSON(w, http.StatusNotImplemented, map[string]any{"error": fmt.Sprintf("unload is not supported for %q backends", b.Type())})
+	}
 }
 
 func (r *Router) handleAdminJobs(w http.ResponseWriter, req *http.Request, parts []string) {

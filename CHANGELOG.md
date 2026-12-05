@@ -4,6 +4,12 @@ All notable changes to this project are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+
+- **Shared model load/unload admin API** — `POST /admin/load` and `POST /admin/unload` work uniformly across every backend type. The target is `{"model": ...}` (resolved like request routing: alias → `backend/model` → bare name) or `{"backend": ...}`. koboldcpp loads/unloads through its own admin API (`reload_config`, passing an `extra_models` `template` as `overrideconfig`); llama.cpp through the server's model API (a backend-level unload frees every loaded model); a command backend is started/stopped — for it the process is the model, so unload stops it; a remote backend gets a 400. The `/v1` request path is unchanged: it stays a pure proxy.
+
 ## [1.2.0] - 2026-12-04
 
 ### Added

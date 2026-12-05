@@ -4,9 +4,11 @@ Guidance for AI agents working in this repository.
 
 `llm-router` is a small OpenAI-compatible LLM router in Go. It sits in front of one or more engines (koboldcpp, vLLM, llama.cpp server, LM Studio, remote OpenAI APIs) and forwards every request to the right one based on the `model` field. Single `main` package; the only external dependency is `gopkg.in/yaml.v3`.
 
-## The one rule: it is a pure proxy
+## The one rule: the request path is a pure proxy
 
-The router **never loads or swaps models**. Koboldcpp loads the requested model itself (when nothing is loaded) and does its own model routing. The router's only admin-API model action is *unloading* the model when idle (`idle_unload`) to free VRAM. `EnsureLoaded` only starts the managed process (when owned) and then forwards — it does not load, swap, or poll. If a change tempts you to make the router "manage" models, stop: that is the backend's job.
+The router **never loads or swaps models while forwarding**. Koboldcpp loads the requested model itself (when nothing is loaded) and does its own model routing; a llama.cpp server routes by the `model` field and loads on demand. `EnsureLoaded` only starts the managed process (when owned) and then forwards — it does not load, swap, or poll. If a change tempts you to make the router "manage" models on the request path, stop: that is the backend's job.
+
+The **admin API is the operator's control plane** and may drive the backends' own model management: `POST /admin/load` / `POST /admin/unload` (shared; target given as `{"model": ...}` — resolved like request routing — or `{"backend": ...}`) and the per-backend endpoints issue the backend's own calls: koboldcpp's `reload_config`, llama.cpp's `/models/load|unload`, or start/stop of a command backend's process. The router relays; the backend does the work. Unloading a command backend means stopping its process — for it, the process is the model. A remote backend (no `command`) has nothing local to load or unload and gets a 400.
 
 ## How routing works
 

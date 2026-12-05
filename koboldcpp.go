@@ -352,6 +352,41 @@ func (k *KoboldCPP) GPUActive() bool {
 	return s == StateReady || s == StateSwapping
 }
 
+// LoadModel asks koboldcpp to load a model through its admin API
+// (reload_config with the model's filename) — the same call kcpp-loader.ps1
+// makes. The backend does the loading; this issues the request and reports
+// whether it was accepted. koboldcpp loads asynchronously, so the model is
+// not necessarily loaded when this returns.
+func (k *KoboldCPP) LoadModel(ctx context.Context, model string) error {
+	body := map[string]string{"filename": model}
+	// A raw .gguf declared with a template (extra_models) needs its
+	// overrideconfig passed along, or koboldcpp loads it without one.
+	for _, e := range k.cfg.ExtraModels {
+		if e.Name == model && e.Template != "" {
+			body["overrideconfig"] = e.Template
+			break
+		}
+	}
+	resp, err := k.adminReq(ctx, http.MethodPost, "/api/admin/reload_config", body)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	data, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	if resp.StatusCode != http.StatusOK {
+		return fmt.Errorf("reload_config %q: status %d: %s", model, resp.StatusCode, strings.TrimSpace(string(data)))
+	}
+	// koboldcpp answers 200 with {"success": false} when the admin key is
+	// wrong or the file cannot be loaded, so the status alone is not enough.
+	var out struct {
+		Success *bool `json:"success"`
+	}
+	if json.Unmarshal(data, &out) == nil && out.Success != nil && !*out.Success {
+		return fmt.Errorf("reload_config %q: %s", model, strings.TrimSpace(string(data)))
+	}
+	return nil
+}
+
 // FreeGPU unloads the current model (VRAM is freed, the process stays up).
 // It takes freeMu (not a request-path lock) so concurrent unloads serialize
 // with each other without stalling the requests that EnsureLoaded serves.
