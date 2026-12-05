@@ -1837,3 +1837,69 @@ func TestSharedAdminUnloadStoppedKoboldIsFast(t *testing.T) {
 		t.Fatalf("unload body: %s", rec.Body.String())
 	}
 }
+
+func TestSharedAdminLoadFreesOtherGPU(t *testing.T) {
+	// Loading on one GPU backend must release the other first (the same
+	// arbitration the request path does), so the new model loads into a
+	// free GPU instead of contending with whatever holds VRAM.
+	mockA := &mockKCPP{options: []string{"A.kcppt", "B.kcppt"}, reloadDelay: 50 * time.Millisecond}
+	srvA := httptest.NewServer(mockA.handler())
+	defer srvA.Close()
+
+	oai := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		json.NewEncoder(w).Encode(map[string]any{"data": []map[string]any{{"id": "llama-70b"}}})
+	}))
+	defer oai.Close()
+
+	cfg := &Config{Backends: []BackendConfig{
+		{Name: "kobold", Type: "koboldcpp", BaseURL: srvA.URL},
+		{Name: "vllm", Type: "openai", BaseURL: oai.URL, Command: "sleep 30", HealthPath: "/v1/models", ExtraModels: []ExtraModel{{Name: "llama-70b"}}},
+	}}
+	cfg.Backends[1].StartTimeout = 10 * time.Second
+	r := NewRouter(cfg)
+	if err := r.backends["kobold"].Discover(context.Background()); err != nil {
+		t.Fatalf("discover: %v", err)
+	}
+	k := r.backends["kobold"].(*KoboldCPP)
+	v := r.backends["vllm"]
+
+	// Load A on kobold; vllm is not running yet, so there is nothing to free.
+	rec := doRequest(t, r, "POST", "/admin/load", `{"model":"A.kcppt"}`)
+	if rec.Code != 200 {
+		t.Fatalf("load A: status %d: %s", rec.Code, rec.Body.String())
+	}
+	waitLoaded(t, mockA, "A.kcppt")
+	// Sync the tracked state while the load is fresh (the periodic
+	// discovery does this in production), so arbitration sees kobold active.
+	if err := k.Discover(context.Background()); err != nil {
+		t.Fatalf("discover: %v", err)
+	}
+	if !k.GPUActive() {
+		t.Fatalf("kobold should be active after loading A")
+	}
+
+	// Load on vllm: kobold's model must be released first.
+	rec = doRequest(t, r, "POST", "/admin/load", `{"model":"llama-70b"}`)
+	if rec.Code != 200 {
+		t.Fatalf("load vllm: status %d: %s", rec.Code, rec.Body.String())
+	}
+	if v.PID() == 0 {
+		t.Fatalf("vllm process not running after load")
+	}
+	mockA.mu.Lock()
+	loaded := mockA.loaded
+	mockA.mu.Unlock()
+	if loaded != "" {
+		t.Fatalf("kobold still holds %q after loading on vllm; want released", loaded)
+	}
+
+	// Load B on kobold: vllm's process must be stopped first.
+	rec = doRequest(t, r, "POST", "/admin/load", `{"model":"B.kcppt"}`)
+	if rec.Code != 200 {
+		t.Fatalf("load B: status %d: %s", rec.Code, rec.Body.String())
+	}
+	waitLoaded(t, mockA, "B.kcppt")
+	if v.PID() != 0 {
+		t.Fatalf("vllm still running (pid %d) after loading on kobold; want stopped", v.PID())
+	}
+}

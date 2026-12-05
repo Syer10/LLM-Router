@@ -4,6 +4,12 @@ All notable changes to this project are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Fixed
+
+- **`POST /admin/load` frees the GPU before loading** — loading a model on one GPU backend now releases every other active GPU backend (koboldcpp unloads its model, an owned process is stopped) and preempts any running job, exactly like the request path. Before, a load left the other backend holding VRAM, so the new model contended with it (or the load failed).
+
 ## [1.3.0] - 2026-12-05
 
 ### Added

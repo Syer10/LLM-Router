@@ -261,6 +261,11 @@ func writeTargetError(w http.ResponseWriter, err error) {
 //     is the model.
 //   - remote:    400 — there is nothing local to load.
 //
+// Loading a GPU backend frees the GPU first, exactly like the request path:
+// every other active GPU backend is released and any running job preempted,
+// so the model loads into a free VRAM instead of contending with whatever
+// holds it.
+//
 // The request path (/v1) is unchanged: it stays a pure proxy. This is an
 // operator action on the control plane; the backend does the loading.
 func (r *Router) handleAdminLoad(w http.ResponseWriter, req *http.Request) {
@@ -276,12 +281,33 @@ func (r *Router) handleAdminLoad(w http.ResponseWriter, req *http.Request) {
 	ctx := req.Context()
 	owned := r.cfgs[b.Name()].Command != ""
 
-	switch bb := b.(type) {
-	case *LlamaCPP:
+	// Reject what cannot load before any side effect: a model-less load on
+	// a model backend, or a load on a remote backend.
+	switch b.(type) {
+	case *LlamaCPP, *KoboldCPP:
 		if model == "" {
-			writeJSON(w, http.StatusBadRequest, map[string]any{"error": `load requires a "model" for llamacpp backends (use /admin/backends/{name}/start to start the process)`})
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": fmt.Sprintf(`load requires a "model" for %s backends (use /admin/backends/{name}/start to start the process)`, b.Type())})
 			return
 		}
+	case *OpenAIBackend:
+		if !owned {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": fmt.Sprintf("backend %s is remote (no command); there is nothing to load", b.Name())})
+			return
+		}
+	}
+
+	// Free the local GPU for this load, mirroring the request path: release
+	// every other active GPU backend (kobold unloads, owned processes stop)
+	// and any running job, so the model loads into a free GPU.
+	if r.cfgs[b.Name()].UsesGPU() {
+		if r.jobs != nil {
+			r.jobs.preempt()
+		}
+		r.freeOtherGPU(b)
+	}
+
+	switch bb := b.(type) {
+	case *LlamaCPP:
 		if owned {
 			if err := bb.EnsureLoaded(ctx, ""); err != nil {
 				writeJSON(w, http.StatusBadGateway, map[string]any{"error": err.Error()})
@@ -296,10 +322,6 @@ func (r *Router) handleAdminLoad(w http.ResponseWriter, req *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]any{"backend": b.Name(), "model": model, "status": "loaded", "state": b.State().String()})
 
 	case *KoboldCPP:
-		if model == "" {
-			writeJSON(w, http.StatusBadRequest, map[string]any{"error": `load requires a "model" for koboldcpp backends (use /admin/backends/{name}/start to start the process)`})
-			return
-		}
 		if owned {
 			if err := bb.EnsureLoaded(ctx, ""); err != nil {
 				writeJSON(w, http.StatusBadGateway, map[string]any{"error": err.Error()})
@@ -316,10 +338,6 @@ func (r *Router) handleAdminLoad(w http.ResponseWriter, req *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]any{"backend": b.Name(), "model": model, "status": "loading", "state": b.State().String()})
 
 	case *OpenAIBackend:
-		if !owned {
-			writeJSON(w, http.StatusBadRequest, map[string]any{"error": fmt.Sprintf("backend %s is remote (no command); there is nothing to load", b.Name())})
-			return
-		}
 		// The process is the model: starting it is the load.
 		if err := bb.EnsureLoaded(ctx, ""); err != nil {
 			writeJSON(w, http.StatusBadGateway, map[string]any{"error": err.Error()})

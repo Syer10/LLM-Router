@@ -286,7 +286,7 @@ What each backend type does:
 | command (owned) | starts the process | **stops the process** — for a command backend the process is the model, so stopping it is what frees the GPU |
 | remote (attached openai) | 400 — nothing local to load | 400 — nothing local to unload |
 
-A command backend that is not running is started automatically on `load`. `load` returns once the backend accepted the request; koboldcpp loads asynchronously, so poll `GET /admin/backends` (or `/v1/models`) until the model shows up. Unloading a backend with nothing loaded is a no-op success. These are operator actions on the control plane — the `/v1` request path is unchanged: it never issues loads, it lets each backend route.
+A command backend that is not running is started automatically on `load`. Loading a GPU backend frees the GPU first, exactly like the request path: every other active GPU backend is released (koboldcpp unloads its model, an owned process is stopped) and any running job is preempted, so the model loads into a free GPU. `load` returns once the backend accepted the request; koboldcpp loads asynchronously, so poll `GET /admin/backends` (or `/v1/models`) until the model shows up. Unloading a backend with nothing loaded is a no-op success. These are operator actions on the control plane — the `/v1` request path is unchanged: it never issues loads, it lets each backend route.
 
 ## systemd (Linux)
 

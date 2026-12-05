@@ -23,7 +23,7 @@ The **admin API is the operator's control plane** and may drive the backends' ow
 The local GPU is a shared resource. A backend is a GPU backend by locality (`BackendConfig.UsesGPU`: `Type == "koboldcpp" || Command != ""`) — koboldcpp always, and any backend the router owns via `command`. A remote backend (no `command`) does not touch the local GPU. The router keeps the GPU free so only one consumer is active at a time:
 
 - **`Router.GPUIdle`** = no GPU backend is `GPUActive`. A backend is active when it holds VRAM: koboldcpp with a loaded model, an owned openai with a running process.
-- **Before a model loads**, the proxy releases every other active GPU backend (`Router.freeOtherGPU`) and any running job, so the model loads into a free GPU. `FreeGPU` is per-type: koboldcpp unloads, owned openai stops the process.
+- **Before a model loads**, the proxy and `POST /admin/load` release every other active GPU backend (`Router.freeOtherGPU`) and any running job, so the model loads into a free GPU. `FreeGPU` is per-type: koboldcpp unloads, owned openai stops the process.
 - **Idle timeouts** (`lifecycle.go`): `idle_unload` is koboldcpp-only (unloads the model, keeps the process); `idle_stop` kills an owned process — for a command backend that is how the GPU is freed. `idle_unload` is rejected at config load for non-kobold backends.
 - **`jobs:`** run GPU-intensive commands on a cron schedule, only while `GPUIdle`. The scheduler (`jobs.go`) ticks every 15s; `on_busy` is `defer` (bounded by `max_wait`) or `skip`. Jobs are the one non-backend process the router spawns — they reuse `splitCommand`, `procGroupAttr`, `logBuffer` from `process.go`.
 
