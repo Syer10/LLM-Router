@@ -5,7 +5,7 @@ A small OpenAI-compatible LLM router in Go. It sits in front of one or more engi
 - **Model discovery** — model lists come from the backends themselves (koboldcpp admin API / OpenAI `/v1/models`), not from static config. The currently-loaded model is listed by the name koboldcpp reports, so the running model is always requestable.
 - **koboldcpp model management** — the router does **not** load or swap models; koboldcpp loads the requested model itself (when nothing is loaded) and does its own model routing. The router's only admin-API model action is *unloading* the model when idle (`/api/admin/reload_config` with `unload_model`), to free VRAM.
 - **llama.cpp server (router mode)** — a `llamacpp` backend wraps one `llama-server` process in router mode (many models, loaded/unloaded on demand). The router discovers every model (with its status) from the server's native `GET /models`, forwards requests by the `model` field, and exposes the server's load/unload/reload model API through `/admin`. The server manages its own models; the router stays a pure proxy.
-- **Shared load/unload API** — `POST /admin/load` / `POST /admin/unload` give one uniform model load/unload across every backend type: koboldcpp and llama.cpp load/unload through their own admin/model APIs, a command backend's process is started/stopped (for it, the process *is* the model), and a remote backend reports there is nothing to do. The `/v1` request path stays a pure proxy.
+- **Shared load/unload API** — `POST /admin/load` / `POST /admin/unload` give one uniform model load/unload across every backend type: koboldcpp and llama.cpp load/unload through their own admin/model APIs, a command backend's process is started/stopped (for it, the process *is* the model), and a remote backend reports there is nothing to do. `POST /admin/unload` with `{"all": true}` frees every GPU backend in one call. The `/v1` request path stays a pure proxy.
 - **Process management** — any backend can be *owned*: the router spawns it, waits for health, restarts it on demand, and kills the whole process tree on idle timeout or shutdown. Omit `command` to attach to an existing instance instead.
 - **VRAM-aware idling** — koboldcpp can *unload* its model after idle time (`idle_unload`; the process stays up, VRAM freed); owned backends can be *killed* after idle time (`idle_stop`), which is how a command backend frees the GPU. A top-level `idle_unload` sets that idle time for every GPU backend at once (koboldcpp unloads, command backends stop).
 - **GPU arbitration** — the local GPU is a shared resource. A backend is a GPU backend by locality (koboldcpp, or any `command` backend); the router keeps the GPU free by releasing other GPU backends before a model loads, and runs GPU-intensive cron jobs only while the GPU is idle.
@@ -268,7 +268,7 @@ The router notices when a backend goes down and keeps checking it, so a backend 
 | `POST /admin/backends/{name}/unload` | free the GPU: unload the model (koboldcpp/llamacpp) or stop an owned process |
 | `POST /admin/backends/{name}/discover` | re-discover models now |
 | `POST /admin/load` | shared: load a model or start a command backend (body `{"model": ...}` or `{"backend": ...}`) |
-| `POST /admin/unload` | shared: unload a model or stop a command backend (body `{"model": ...}` or `{"backend": ...}`) |
+| `POST /admin/unload` | shared: unload a model or stop a command backend (body `{"model": ...}`, `{"backend": ...}`, or `{"all": true}` to free every GPU backend) |
 | `GET /admin/backends/{name}/models` | llama.cpp: list models with per-model status |
 | `POST /admin/backends/{name}/models/load` | llama.cpp: load a model (body `{"model": ...}`) |
 | `POST /admin/backends/{name}/models/unload` | llama.cpp: unload a model (body `{"model": ...}`) |
@@ -286,6 +286,7 @@ Backend states: `stopped`, `starting`, `ready`, `swapping`, `unloaded`, `unhealt
 
 - `{"model": "..."}` — resolved like request routing (alias → `backend/model` → bare name).
 - `{"backend": "..."}` — the whole backend, without a specific model.
+- `{"all": true}` — unload only: free every GPU backend in one call. It cannot be combined with `model`/`backend`, and `POST /admin/load` rejects it.
 
 What each backend type does:
 
@@ -297,6 +298,8 @@ What each backend type does:
 | remote (attached openai) | 400 — nothing local to load | 400 — nothing local to unload |
 
 A command backend that is not running is started automatically on `load`. Loading a GPU backend frees the GPU first, exactly like the request path: every other active GPU backend is released (koboldcpp unloads its model, an owned process is stopped) and any running job is preempted, so the model loads into a free GPU. `load` returns once the backend accepted the request; koboldcpp loads asynchronously, so poll `GET /admin/backends` (or `/v1/models`) until the model shows up. Unloading a backend with nothing loaded is a no-op success. These are operator actions on the control plane — the `/v1` request path is unchanged: it never issues loads, it lets each backend route.
+
+Global unload (`POST /admin/unload` with `{"all": true}`) frees every GPU backend at once — koboldcpp and llamacpp unload their models (processes stay up), owned command backends stop their processes, remote backends are skipped — and reports each backend's outcome (`{"backends": [{"backend": ..., "status": ...}]}`). It is best-effort: one backend failing does not stop the others. Jobs are not touched; they only run while the GPU is idle.
 
 ## systemd (Linux)
 

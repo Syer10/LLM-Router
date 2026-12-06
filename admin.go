@@ -24,7 +24,7 @@ import (
 //	POST /admin/backends/{name}/unload      free the GPU (unload model / stop owned process)
 //	POST /admin/backends/{name}/discover    re-discover models now
 //	POST /admin/load                        load a model / start a command backend (body {"model"} or {"backend"})
-//	POST /admin/unload                      unload a model / stop a command backend (body {"model"} or {"backend"})
+//	POST /admin/unload                      unload a model / stop a command backend (body {"model"}, {"backend"}, or {"all": true})
 func (r *Router) HandleAdmin(w http.ResponseWriter, req *http.Request) {
 	if !r.authOK(req) {
 		writeJSON(w, http.StatusUnauthorized, map[string]any{"error": "invalid or missing API key"})
@@ -208,20 +208,33 @@ type adminNotFound struct{ msg string }
 
 func (e adminNotFound) Error() string { return e.msg }
 
-// adminTarget resolves the target of a shared load/unload request from its
-// JSON body: "model" resolves like request routing (alias -> backend/model
-// -> bare name); "backend" names a backend directly (whole-backend action).
-// At least one is required; "model" wins when both are given.
-func (r *Router) adminTarget(req *http.Request) (Backend, string, error) {
-	var in struct {
-		Model   string `json:"model"`
-		Backend string `json:"backend"`
-	}
+// adminTargetIn is the parsed body of a shared load/unload request: the
+// target is a "model" (resolved like request routing), a "backend"
+// (whole-backend action), or "all" (every GPU backend; unload only).
+type adminTargetIn struct {
+	Model   string `json:"model"`
+	Backend string `json:"backend"`
+	All     bool   `json:"all"`
+}
+
+// readAdminTargetIn decodes the JSON body of a shared load/unload request.
+// An empty body is allowed: it simply leaves every field unset.
+func readAdminTargetIn(req *http.Request) (adminTargetIn, error) {
+	var in adminTargetIn
 	if req.Body != nil {
 		if err := json.NewDecoder(req.Body).Decode(&in); err != nil && err != io.EOF {
-			return nil, "", fmt.Errorf("reading body: %w", err)
+			return in, fmt.Errorf("reading body: %w", err)
 		}
 	}
+	return in, nil
+}
+
+// adminTarget resolves a model/backend target from a parsed request body:
+// "model" resolves like request routing (alias -> backend/model -> bare
+// name); "backend" names a backend directly (whole-backend action). At least
+// one is required; "model" wins when both are given. Callers that accept
+// "all" must handle it before calling this — it is not a target here.
+func (r *Router) adminTarget(in adminTargetIn) (Backend, string, error) {
 	if in.Model != "" {
 		b, model, err := r.Resolve(in.Model)
 		if err != nil {
@@ -273,7 +286,16 @@ func (r *Router) handleAdminLoad(w http.ResponseWriter, req *http.Request) {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
-	b, model, err := r.adminTarget(req)
+	in, err := readAdminTargetIn(req)
+	if err != nil {
+		writeTargetError(w, err)
+		return
+	}
+	if in.All {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": `"all" is only valid for POST /admin/unload`})
+		return
+	}
+	b, model, err := r.adminTarget(in)
 	if err != nil {
 		writeTargetError(w, err)
 		return
@@ -353,7 +375,8 @@ func (r *Router) handleAdminLoad(w http.ResponseWriter, req *http.Request) {
 
 // handleAdminUnload serves POST /admin/unload, the shared model-unload
 // endpoint: one uniform call across every backend type. The target comes
-// from the body ("model" or "backend"). What "unload" means per backend type:
+// from the body ("model", "backend", or {"all": true} to free every GPU
+// backend at once). What "unload" means per backend type:
 //
 //   - llamacpp:  the server's model API unloads the named model — or every
 //     loaded model when no model is given; the process stays up.
@@ -366,7 +389,20 @@ func (r *Router) handleAdminUnload(w http.ResponseWriter, req *http.Request) {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
-	b, model, err := r.adminTarget(req)
+	in, err := readAdminTargetIn(req)
+	if err != nil {
+		writeTargetError(w, err)
+		return
+	}
+	if in.All {
+		if in.Model != "" || in.Backend != "" {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": `"all" cannot be combined with "model" or "backend"`})
+			return
+		}
+		r.handleUnloadAll(w, req)
+		return
+	}
+	b, model, err := r.adminTarget(in)
 	if err != nil {
 		writeTargetError(w, err)
 		return
@@ -424,6 +460,69 @@ func (r *Router) handleAdminUnload(w http.ResponseWriter, req *http.Request) {
 	default:
 		writeJSON(w, http.StatusNotImplemented, map[string]any{"error": fmt.Sprintf("unload is not supported for %q backends", b.Type())})
 	}
+}
+
+// unloadAllResult is one backend's outcome in a global unload.
+type unloadAllResult struct {
+	Backend string `json:"backend"`
+	Model   string `json:"model,omitempty"`
+	Status  string `json:"status"`
+	State   string `json:"state"`
+	Error   string `json:"error,omitempty"`
+}
+
+// handleUnloadAll serves the global form of POST /admin/unload ({"all": true}):
+// free every GPU backend in one call — koboldcpp and llama.cpp backends unload
+// their models (processes stay up), owned command backends stop their
+// processes, remote backends are skipped (they hold no local VRAM). It is
+// best-effort: one backend failing does not stop the others, and the response
+// always lists every GPU backend with its outcome. Jobs are not touched: they
+// only run while the GPU is idle, so there is nothing to free from them.
+func (r *Router) handleUnloadAll(w http.ResponseWriter, req *http.Request) {
+	ctx := req.Context()
+	results := []unloadAllResult{}
+	for _, name := range r.order {
+		if !r.cfgs[name].UsesGPU() {
+			continue
+		}
+		res := unloadAllResult{Backend: name}
+		switch bb := r.backends[name].(type) {
+		case *KoboldCPP:
+			// FreeGPU only acts on the model the router tracks as loaded, and
+			// it may have been loaded (or changed) since the last discovery —
+			// refresh first so the unload targets what is actually loaded.
+			bb.Discover(ctx)
+			res.Model = bb.LoadedModel()
+			if r.backends[name].State() == StateStopped {
+				// The owned process is dead (or was never started): its VRAM
+				// is gone with it, and the admin API is unreachable — FreeGPU
+				// would only time out against it.
+				res.Status = "stopped"
+			} else if err := bb.FreeGPU(ctx); err != nil {
+				res.Status, res.Error = "error", err.Error()
+			} else {
+				res.Status = "unloaded"
+			}
+		case *LlamaCPP:
+			// FreeGPU acts on the tracked per-model status — refresh first.
+			bb.Discover(ctx)
+			if err := bb.FreeGPU(ctx); err != nil {
+				res.Status, res.Error = "error", err.Error()
+			} else {
+				res.Status = "unloaded"
+			}
+		case *OpenAIBackend:
+			// The process is the model: stopping it frees the GPU. (UsesGPU
+			// for an openai backend implies it is owned.)
+			bb.StopProcess()
+			res.Status = "stopped"
+		default:
+			continue
+		}
+		res.State = r.backends[name].State().String()
+		results = append(results, res)
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"backends": results})
 }
 
 func (r *Router) handleAdminJobs(w http.ResponseWriter, req *http.Request, parts []string) {

@@ -1905,6 +1905,104 @@ func TestSharedAdminLoadFreesOtherGPU(t *testing.T) {
 	}
 }
 
+func TestSharedAdminUnloadAll(t *testing.T) {
+	// {"all": true} frees every GPU backend in one call: koboldcpp and
+	// llama.cpp unload their models, an owned command backend's process is
+	// stopped, remote backends are skipped. The GPU backends are set up
+	// through the mocks directly: admin load frees the other GPU backend
+	// first (arbitration), so two of them cannot be loaded via the API.
+	mockK := &mockKCPP{options: []string{"A.kcppt", "B.kcppt"}, reloadDelay: 10 * time.Millisecond}
+	srvK := httptest.NewServer(mockK.handler())
+	defer srvK.Close()
+	mockK.mu.Lock()
+	mockK.loaded = "A.kcppt"
+	mockK.mu.Unlock()
+
+	mockL := &mockLlamaCPP{models: map[string]string{"m1": "loaded", "m2": "unloaded"}}
+	srvL := httptest.NewServer(mockL.handler())
+	defer srvL.Close()
+
+	cfg := &Config{Backends: []BackendConfig{
+		{Name: "kobold", Type: "koboldcpp", BaseURL: srvK.URL},
+		{Name: "llama", Type: "llamacpp", BaseURL: srvL.URL},
+		// Owned command backend, never started: stopping it is a safe no-op.
+		{Name: "vllm", Type: "openai", BaseURL: "http://127.0.0.1:1", Command: "sleep 30", HealthPath: "/v1/models", ExtraModels: []ExtraModel{{Name: "llama-70b"}}},
+		// Remote: holds no local VRAM, must be skipped.
+		{Name: "cloud", Type: "openai", BaseURL: "http://127.0.0.1:2/v1"},
+	}}
+	r := NewRouter(cfg)
+
+	rec := doRequest(t, r, "POST", "/admin/unload", `{"all":true}`)
+	if rec.Code != 200 {
+		t.Fatalf("unload all: status %d: %s", rec.Code, rec.Body.String())
+	}
+	type result struct {
+		Backend string `json:"backend"`
+		Model   string `json:"model"`
+		Status  string `json:"status"`
+		State   string `json:"state"`
+		Error   string `json:"error"`
+	}
+	var out struct {
+		Backends []result `json:"backends"`
+	}
+	if err := json.NewDecoder(rec.Body).Decode(&out); err != nil {
+		t.Fatalf("decode: %v", err)
+	}
+	byName := map[string]result{}
+	for _, res := range out.Backends {
+		byName[res.Backend] = res
+	}
+	if len(out.Backends) != 3 {
+		t.Fatalf("backends in response = %d, want 3 (remote skipped): %s", len(out.Backends), rec.Body.String())
+	}
+	if byName["kobold"].Status != "unloaded" || byName["kobold"].Model != "A.kcppt" {
+		t.Fatalf("kobold result: %+v", byName["kobold"])
+	}
+	if byName["llama"].Status != "unloaded" {
+		t.Fatalf("llama result: %+v", byName["llama"])
+	}
+	if byName["vllm"].Status != "stopped" || byName["vllm"].State != "stopped" {
+		t.Fatalf("vllm result: %+v", byName["vllm"])
+	}
+	if _, ok := byName["cloud"]; ok {
+		t.Fatalf("remote backend must be skipped: %s", rec.Body.String())
+	}
+
+	// The backends actually released their models.
+	mockK.mu.Lock()
+	loadedK := mockK.loaded
+	mockK.mu.Unlock()
+	if loadedK != "" {
+		t.Fatalf("kobold mock still loaded: %q", loadedK)
+	}
+	mockL.mu.Lock()
+	st := mockL.models["m1"]
+	mockL.mu.Unlock()
+	if st != "unloaded" {
+		t.Fatalf("llama mock m1 status = %q, want unloaded", st)
+	}
+
+	// Validation: "all" is unload-only and cannot name a target.
+	rec = doRequest(t, r, "POST", "/admin/unload", `{"all":true,"model":"A.kcppt"}`)
+	if rec.Code != 400 {
+		t.Fatalf("all+model: status %d, want 400: %s", rec.Code, rec.Body.String())
+	}
+	rec = doRequest(t, r, "POST", "/admin/unload", `{"all":true,"backend":"kobold"}`)
+	if rec.Code != 400 {
+		t.Fatalf("all+backend: status %d, want 400: %s", rec.Code, rec.Body.String())
+	}
+	rec = doRequest(t, r, "POST", "/admin/load", `{"all":true}`)
+	if rec.Code != 400 {
+		t.Fatalf("load all: status %d, want 400: %s", rec.Code, rec.Body.String())
+	}
+	// An empty body still means "no target" -> 400, not a silent global unload.
+	rec = doRequest(t, r, "POST", "/admin/unload", "")
+	if rec.Code != 400 {
+		t.Fatalf("empty body: status %d, want 400: %s", rec.Code, rec.Body.String())
+	}
+}
+
 // --- down detection and recovery ---
 
 func TestUnhealthyBackendRecheckedUntilItRecovers(t *testing.T) {

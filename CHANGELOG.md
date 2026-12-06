@@ -4,6 +4,12 @@ All notable changes to this project are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+
+- **Global unload** — `POST /admin/unload` accepts `{"all": true}` to free every GPU backend in one call: koboldcpp and llama.cpp backends unload their models (processes stay up), owned command backends stop their processes, remote backends are skipped. Best-effort — one backend failing does not stop the others — and the response lists every GPU backend's outcome. Jobs are untouched; they only run while the GPU is idle.
+
 ## [1.4.0] - 2026-12-05
 
 ### Added
