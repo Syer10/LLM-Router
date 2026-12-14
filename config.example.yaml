@@ -14,8 +14,10 @@ refresh_interval: 5m
 # serving) is re-checked, so it is picked up as soon as it answers again.
 # Defaults to 15s.
 health_interval: 15s
-# Legacy: the router no longer loads/swaps models (koboldcpp does), so this
-# is accepted but unused.
+# How long a request to one backend waits for another backend's model load to
+# finish before proceeding anyway. A backend loading a model is unresponsive,
+# so its GPU cannot be freed mid-load; the wait bounds how long the other
+# backend's request is held up (the load itself is not cut short).
 swap_timeout: 15m
 # Cap on a single request body, in bytes (memory-exhaustion DoS guard).
 # Requests larger than this get a 413. Defaults to 104857600 (100 MiB).

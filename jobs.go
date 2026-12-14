@@ -13,6 +13,7 @@ import (
 	"os"
 	"os/exec"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -24,11 +25,11 @@ import (
 // mechanism: traffic stops, the model unloads after idle_unload, VRAM frees,
 // and the job becomes eligible.
 type Job struct {
-	Name     string        `yaml:"name"`
-	Schedule string        `yaml:"schedule"` // cron expression (5 fields)
-	Command  string        `yaml:"command"`
-	WorkDir  string        `yaml:"workdir"`
-	Env      []string      `yaml:"env"`
+	Name     string   `yaml:"name"`
+	Schedule string   `yaml:"schedule"` // cron expression (5 fields)
+	Command  string   `yaml:"command"`
+	WorkDir  string   `yaml:"workdir"`
+	Env      []string `yaml:"env"`
 	// Timeout caps a single run; 0 = no limit.
 	Timeout time.Duration `yaml:"timeout"`
 	// OnBusy is what to do when the GPU is busy at the scheduled time:
@@ -339,7 +340,10 @@ func (r *Router) GPUIdle() bool {
 
 // freeOtherGPU releases every active GPU backend except `keep`, so `keep` can
 // load its model into a free GPU. It is synchronous: the frees complete before
-// the caller proceeds, so the model does not contend for VRAM.
+// the caller proceeds, so the model does not contend for VRAM. Each backend is
+// refreshed first: GPUActive and FreeGPU act on tracked state, which can be
+// stale (the backend may have loaded, unloaded, or died since the last
+// discovery).
 func (r *Router) freeOtherGPU(keep Backend) {
 	for _, name := range r.order {
 		if name == keep.Name() {
@@ -349,6 +353,7 @@ func (r *Router) freeOtherGPU(keep Backend) {
 			continue
 		}
 		y := r.backends[name]
+		y.Discover(context.Background())
 		if y.GPUActive() {
 			log.Printf("[%s] releasing GPU for %s", name, keep.Name())
 			if err := y.FreeGPU(context.Background()); err != nil {
@@ -356,6 +361,105 @@ func (r *Router) freeOtherGPU(keep Backend) {
 			}
 		}
 	}
+}
+
+// A backend that has to load a model is unresponsive while it loads: its API
+// only answers once the model is in (llama.cpp and koboldcpp load inside the
+// request). A request to another backend therefore waits for the load to
+// finish — freeing the GPU mid-load fails (the API is down) and the two models
+// would contend for VRAM. A load window is open from the moment a request is
+// forwarded to a backend that will load, until the forward returns; other
+// backends' requests wait for open windows, bounded by swap_timeout.
+
+// beginLoad opens a load window for name and returns the closer that ends it.
+// A second request to the same backend joins the open window (the backend
+// serializes its own loads); only the first closer acts.
+func (r *Router) beginLoad(name string) func() {
+	r.loadMu.Lock()
+	defer r.loadMu.Unlock()
+	if _, ok := r.loading[name]; ok {
+		return func() {}
+	}
+	ch := make(chan struct{})
+	r.loading[name] = ch
+	return func() {
+		r.loadMu.Lock()
+		defer r.loadMu.Unlock()
+		if r.loading[name] == ch {
+			delete(r.loading, name)
+			close(ch)
+		}
+	}
+}
+
+// waitOtherLoads blocks until no backend other than keep has an open load
+// window, the timeout passes (a wedged backend must not block forever), or the
+// request's context is done (the client left: stop waiting).
+func (r *Router) waitOtherLoads(keep string, timeout time.Duration, ctx context.Context) {
+	deadline := time.NewTimer(timeout)
+	defer deadline.Stop()
+	for {
+		r.loadMu.Lock()
+		var open []chan struct{}
+		for name, ch := range r.loading {
+			if name != keep {
+				open = append(open, ch)
+			}
+		}
+		r.loadMu.Unlock()
+		if len(open) == 0 {
+			return
+		}
+		select {
+		case <-open[0]:
+			// One window closed; re-check the rest.
+		case <-deadline.C:
+			return
+		case <-ctx.Done():
+			return
+		}
+	}
+}
+
+// trackLoadUntilResponsive keeps a load window open until the backend answers
+// again: a forward that died before the load completed (the client canceled)
+// leaves the backend loading with its API down, and other backends must keep
+// waiting for it. A backend that is unreachable (connection refused) is down,
+// not loading, so the window closes right away.
+func (r *Router) trackLoadUntilResponsive(b Backend, end func()) {
+	deadline := time.Now().Add(r.cfg.SwapTimeout)
+	for {
+		err := b.Discover(context.Background())
+		if err == nil || strings.Contains(err.Error(), "connection refused") {
+			end()
+			return
+		}
+		if !time.Now().Before(deadline) {
+			end()
+			return
+		}
+		time.Sleep(2 * time.Second)
+	}
+}
+
+// willLoad reports whether forwarding to b will make it unresponsive for the
+// duration of the request: koboldcpp's API is single-threaded (down for the
+// whole request, load or generation), a llama.cpp backend loads the requested
+// model when it is not loaded, and an owned process that is not running loads
+// while it starts.
+func willLoad(b Backend, model string) bool {
+	switch bb := b.(type) {
+	case *KoboldCPP:
+		return true
+	case *LlamaCPP:
+		if s, ok := bb.ModelStatuses()[model]; ok {
+			return s != "loaded"
+		}
+		return bb.State() != StateReady // single-model mode: up means loaded
+	case *OpenAIBackend:
+		return bb.State() != StateReady
+	}
+	return false
 }
 
 // --- admin API ---

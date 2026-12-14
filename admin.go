@@ -320,8 +320,14 @@ func (r *Router) handleAdminLoad(w http.ResponseWriter, req *http.Request) {
 
 	// Free the local GPU for this load, mirroring the request path: release
 	// every other active GPU backend (kobold unloads, owned processes stop)
-	// and any running job, so the model loads into a free GPU.
+	// and any running job, so the model loads into a free GPU. Backends that
+	// are still loading a model are waited for first (their API is down
+	// mid-load).
 	if r.cfgs[b.Name()].UsesGPU() {
+		r.waitOtherLoads(b.Name(), r.cfg.SwapTimeout, req.Context())
+		if req.Context().Err() != nil {
+			return // client left while waiting: free nothing, load nothing
+		}
 		if r.jobs != nil {
 			r.jobs.preempt()
 		}
@@ -330,6 +336,18 @@ func (r *Router) handleAdminLoad(w http.ResponseWriter, req *http.Request) {
 
 	switch bb := b.(type) {
 	case *LlamaCPP:
+		// The server's /models/load blocks while the model loads: keep other
+		// backends' requests away for the duration.
+		var end func()
+		handoff := false
+		if willLoad(bb, model) {
+			end = r.beginLoad(b.Name())
+			defer func() {
+				if !handoff {
+					end()
+				}
+			}()
+		}
 		if owned {
 			if err := bb.EnsureLoaded(ctx, ""); err != nil {
 				writeJSON(w, http.StatusBadGateway, map[string]any{"error": err.Error()})
@@ -338,6 +356,13 @@ func (r *Router) handleAdminLoad(w http.ResponseWriter, req *http.Request) {
 		}
 		if err := bb.LoadModel(ctx, model); err != nil {
 			writeJSON(w, http.StatusBadGateway, map[string]any{"error": err.Error()})
+			if end != nil && req.Context().Err() != nil {
+				// The caller gave up mid-load: the server may still be
+				// loading with its API down. Keep the window open until it
+				// answers again.
+				handoff = true
+				go r.trackLoadUntilResponsive(bb, end)
+			}
 			return
 		}
 		bb.Discover(ctx)

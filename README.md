@@ -60,7 +60,7 @@ See [config.example.yaml](config.example.yaml). `${VAR}` references are expanded
 listen: 127.0.0.1:4000
 refresh_interval: 5m     # model re-discovery period
 health_interval: 15s     # re-check cadence for backends marked down (see below)
-swap_timeout: 15m        # legacy, unused (koboldcpp loads models itself)
+swap_timeout: 15m        # max wait for another backend's model load before proceeding
 max_body_bytes: 104857600  # request-body cap in bytes (default 100 MiB); 413 above it
 idle_unload: 30m         # global: free the GPU after this idle time (see below)
 
@@ -192,6 +192,7 @@ A `llamacpp` backend wraps one `llama-server` process. It works in both single-m
 The local GPU is a single shared resource. A backend is a GPU backend by locality: **koboldcpp always, and any backend the router owns via `command`** (a local vLLM/Ollama/...). A remote backend (no `command`) does not touch the local GPU. The router keeps the GPU free so only one consumer is active at a time:
 
 - **Before a model loads** — when a request is routed to a GPU backend, the router first releases every *other* active GPU backend (koboldcpp unloads its model; owned backends are killed) and any running job, then loads the model into the free GPU.
+- **While a backend is loading** — a backend loading a model is unresponsive (its API is down mid-load), so its GPU can't be freed. A request routed to another backend first waits for any in-progress model load to finish (bounded by `swap_timeout`), then frees that backend's GPU. The wait covers the whole koboldcpp request (its API is single-threaded), the llama.cpp load, and an owned process's start. A client that leaves during the wait ends its request; a client that cancels mid-load keeps the load window open until the backend answers again, so other backends still wait for the load.
 - **Before a job runs** — a scheduled job starts only when no GPU backend is active (`GPUIdle`).
 - **On idle** — `idle_unload` (koboldcpp) and `idle_stop` (owned) free the GPU automatically, which is what makes jobs eligible.
 

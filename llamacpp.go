@@ -67,9 +67,9 @@ func NewLlamaCPP(cfg BackendConfig) *LlamaCPP {
 	return l
 }
 
-func (l *LlamaCPP) Name() string   { return l.cfg.Name }
-func (l *LlamaCPP) Type() string   { return "llamacpp" }
-func (l *LlamaCPP) Touch()         { l.actMu.Lock(); l.lastAct = time.Now(); l.actMu.Unlock() }
+func (l *LlamaCPP) Name() string { return l.cfg.Name }
+func (l *LlamaCPP) Type() string { return "llamacpp" }
+func (l *LlamaCPP) Touch()       { l.actMu.Lock(); l.lastAct = time.Now(); l.actMu.Unlock() }
 func (l *LlamaCPP) LastActivity() time.Time {
 	l.actMu.Lock()
 	defer l.actMu.Unlock()
@@ -303,17 +303,46 @@ func (l *LlamaCPP) GPUActive() bool {
 // the process stays up and warm). It works for owned and attached backends
 // alike (the model API is reachable in both) and is a no-op when nothing is
 // loaded (e.g. single-model mode, which has no per-model status).
+//
+// The tracked status can be stale — the server manages its own models (LRU
+// eviction, on-demand loads) and discovery is periodic — so FreeGPU refreshes
+// before acting and re-checks after. A model that is still loading answers
+// 400 "model is not running" to /models/unload and finishes loading right
+// after, keeping the VRAM: FreeGPU waits for such a load to settle and then
+// unloads it, up to a deadline.
 func (l *LlamaCPP) FreeGPU(ctx context.Context) error {
-	for name, status := range l.ModelStatuses() {
-		if status == "loaded" || status == "loading" {
+	deadline := time.Now().Add(60 * time.Second)
+	for {
+		discErr := l.Discover(ctx)
+		still, refused := 0, false
+		for name, status := range l.ModelStatuses() {
+			if status != "loaded" && status != "loading" {
+				continue
+			}
+			still++
 			if err := l.UnloadModel(ctx, name); err != nil {
+				refused = true
 				log.Printf("[%s] unload %q: %v", l.cfg.Name, name, err)
 			}
 		}
+		if still == 0 {
+			return nil
+		}
+		if discErr != nil {
+			// The server is unreachable: what it reports is out of reach, and
+			// the health loop will re-check it.
+			return discErr
+		}
+		if !time.Now().Before(deadline) {
+			return fmt.Errorf("timed out freeing GPU: %d model(s) still loaded", still)
+		}
+		if refused {
+			// A refused unload usually means the model is still loading (400
+			// "model is not running"); it will finish loading and keep the VRAM,
+			// so wait for the load to settle and try again.
+			time.Sleep(2 * time.Second)
+		}
 	}
-	// Refresh so the next GPUActive check sees the models as unloaded.
-	l.Discover(ctx)
-	return nil
 }
 
 func (l *LlamaCPP) Forward(ctx context.Context, method, subpath string, body []byte, headers http.Header) (*http.Response, error) {

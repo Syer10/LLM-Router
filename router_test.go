@@ -786,7 +786,7 @@ func TestSplitCommand(t *testing.T) {
 			"vllm", "serve", "/models/my model.gguf", "--port", "8000",
 		},
 		`  spaced   out  `: {"spaced", "out"},
-		"": {},
+		"":                 {},
 	}
 	for in, want := range cases {
 		got := splitCommand(in)
@@ -931,7 +931,7 @@ func TestExtraModelsListedWhenNotRunning(t *testing.T) {
 		Backends: []BackendConfig{
 			{
 				Name: "vllm", Type: "openai", BaseURL: "http://127.0.0.1:1/v1",
-				Command: "vllm serve",
+				Command:     "vllm serve",
 				ExtraModels: []ExtraModel{{Name: "llama-70b"}},
 			},
 		},
@@ -1241,11 +1241,26 @@ func TestJobAdminEndpoints(t *testing.T) {
 // load/unload API; with noNativeModels set it omits /models to emulate
 // single-model mode (forcing the /v1/models fallback).
 type mockLlamaCPP struct {
-	mu              sync.Mutex
-	models          map[string]string // name -> status
-	noNativeModels  bool
-	loadCalls       []string
-	unloadCalls     []string
+	mu             sync.Mutex
+	models         map[string]string // name -> status
+	noNativeModels bool
+	loadCalls      []string
+	unloadCalls    []string
+	// refuseUnloadLoading makes /models/unload answer 400 "model is not
+	// running" for a model whose status is "loading", like the real server.
+	refuseUnloadLoading bool
+	// settleAfter flips every "loading" model to "loaded" this long after the
+	// first refused unload (the load finishing behind the router's back); 0
+	// disables it.
+	settleAfter time.Duration
+	settled     map[string]bool
+	// loadDelay makes /v1/chat/completions block this long before answering
+	// (the model loads inside the request) and mark the requested model
+	// loaded; 0 disables it.
+	loadDelay time.Duration
+	// loading marks a loadDelay chat request in flight: the control API
+	// answers 500 while it is set (the backend is unresponsive mid-load).
+	loading bool
 }
 
 func (m *mockLlamaCPP) handler() http.Handler {
@@ -1256,6 +1271,14 @@ func (m *mockLlamaCPP) handler() http.Handler {
 	mux.HandleFunc("/models", func(w http.ResponseWriter, r *http.Request) {
 		if m.noNativeModels {
 			http.NotFound(w, r)
+			return
+		}
+		m.mu.Lock()
+		loading := m.loading
+		m.mu.Unlock()
+		if loading {
+			w.WriteHeader(http.StatusInternalServerError)
+			json.NewEncoder(w).Encode(map[string]any{"error": "model is loading"})
 			return
 		}
 		m.mu.Lock()
@@ -1286,12 +1309,47 @@ func (m *mockLlamaCPP) handler() http.Handler {
 		}
 		json.NewDecoder(r.Body).Decode(&in)
 		m.mu.Lock()
+		loading := m.loading
+		m.mu.Unlock()
+		if loading {
+			w.WriteHeader(http.StatusInternalServerError)
+			json.NewEncoder(w).Encode(map[string]any{"error": "model is loading"})
+			return
+		}
+		m.mu.Lock()
 		m.unloadCalls = append(m.unloadCalls, in.Model)
+		if m.refuseUnloadLoading && m.models[in.Model] == "loading" {
+			if m.settleAfter > 0 && !m.settled[in.Model] {
+				if m.settled == nil {
+					m.settled = map[string]bool{}
+				}
+				m.settled[in.Model] = true
+				go func(name string) {
+					time.Sleep(m.settleAfter)
+					m.mu.Lock()
+					m.models[name] = "loaded"
+					m.mu.Unlock()
+				}(in.Model)
+			}
+			m.mu.Unlock()
+			w.WriteHeader(http.StatusBadRequest)
+			json.NewEncoder(w).Encode(map[string]any{"error": map[string]any{
+				"code": 400, "message": "model is not running", "type": "invalid_request_error",
+			}})
+			return
+		}
 		m.models[in.Model] = "unloaded"
 		m.mu.Unlock()
 		json.NewEncoder(w).Encode(map[string]any{"success": true})
 	})
 	mux.HandleFunc("/v1/models", func(w http.ResponseWriter, _ *http.Request) {
+		m.mu.Lock()
+		loading := m.loading
+		m.mu.Unlock()
+		if loading {
+			w.WriteHeader(http.StatusInternalServerError)
+			return
+		}
 		m.mu.Lock()
 		data := make([]map[string]any, 0, len(m.models))
 		for name := range m.models {
@@ -1305,6 +1363,19 @@ func (m *mockLlamaCPP) handler() http.Handler {
 			Model string `json:"model"`
 		}
 		json.NewDecoder(r.Body).Decode(&req)
+		m.mu.Lock()
+		delay := m.loadDelay
+		if delay > 0 {
+			m.models[req.Model] = "loaded"
+			m.loading = true
+		}
+		m.mu.Unlock()
+		if delay > 0 {
+			time.Sleep(delay)
+			m.mu.Lock()
+			m.loading = false
+			m.mu.Unlock()
+		}
 		json.NewEncoder(w).Encode(map[string]any{
 			"choices": []map[string]any{{"message": map[string]any{"role": "assistant", "content": "hello from " + req.Model}}},
 		})
@@ -1548,6 +1619,274 @@ func TestLlamaCPPFreeGPUUnloadsModels(t *testing.T) {
 	// No loaded models remain -> not active.
 	if l.GPUActive() {
 		t.Fatalf("GPUActive = true, want false (no models loaded)")
+	}
+}
+
+func TestLlamaCPPFreeGPUWaitsForLoadingModel(t *testing.T) {
+	// The incident: a model was still loading when the GPU was freed for
+	// another backend. The server refuses to unload it (400 "model is not
+	// running"), the load finishes right after, and the model would keep the
+	// VRAM. FreeGPU must wait for the load to settle and unload it anyway.
+	mock := &mockLlamaCPP{
+		models:              map[string]string{"Qwen4-35B": "loading"},
+		refuseUnloadLoading: true,
+		settleAfter:         500 * time.Millisecond,
+	}
+	srv := httptest.NewServer(mock.handler())
+	defer srv.Close()
+
+	cfg := &Config{Backends: []BackendConfig{{Name: "llama", Type: "llamacpp", BaseURL: srv.URL}}}
+	r := NewRouter(cfg)
+	l := r.backends["llama"].(*LlamaCPP)
+
+	if err := l.FreeGPU(context.Background()); err != nil {
+		t.Fatalf("free GPU: %v", err)
+	}
+
+	mock.mu.Lock()
+	status := mock.models["Qwen4-35B"]
+	unloads := len(mock.unloadCalls)
+	mock.mu.Unlock()
+	if status != "unloaded" {
+		t.Fatalf("model status after free = %q, want unloaded", status)
+	}
+	if unloads < 2 {
+		t.Fatalf("unload calls = %d, want a retry after the load settled", unloads)
+	}
+	if l.GPUActive() {
+		t.Fatalf("GPUActive = true, want false (no models loaded)")
+	}
+}
+
+func TestLlamaCPPFreeGPURefreshesBeforeUnloading(t *testing.T) {
+	// The tracked status can be stale (discovery is periodic): the model was
+	// already gone by the time the GPU was freed. FreeGPU refreshes first, so
+	// it finds nothing to unload instead of getting a 400 from the server.
+	mock := &mockLlamaCPP{models: map[string]string{"Qwen4-35B": "loaded"}}
+	srv := httptest.NewServer(mock.handler())
+	defer srv.Close()
+
+	cfg := &Config{Backends: []BackendConfig{{Name: "llama", Type: "llamacpp", BaseURL: srv.URL}}}
+	r := NewRouter(cfg)
+	l := r.backends["llama"].(*LlamaCPP)
+	if err := l.Discover(context.Background()); err != nil {
+		t.Fatalf("discover: %v", err)
+	}
+	if !l.GPUActive() {
+		t.Fatalf("GPUActive = false, want true (model loaded)")
+	}
+
+	// The server drops the model behind the router's back (e.g. LRU eviction).
+	mock.mu.Lock()
+	mock.models["Qwen4-35B"] = "unloaded"
+	mock.mu.Unlock()
+
+	if err := l.FreeGPU(context.Background()); err != nil {
+		t.Fatalf("free GPU: %v", err)
+	}
+	mock.mu.Lock()
+	unloads := len(mock.unloadCalls)
+	mock.mu.Unlock()
+	if unloads != 0 {
+		t.Fatalf("unload calls = %d, want 0 (the model was already gone)", unloads)
+	}
+	if l.GPUActive() {
+		t.Fatalf("GPUActive = true, want false")
+	}
+}
+
+func TestRequestWaitsForOtherBackendLoading(t *testing.T) {
+	// A backend that is loading a model is unresponsive: a request to another
+	// backend must wait for the load to finish — then free the loading
+	// backend's GPU — instead of forwarding into VRAM contention.
+	mockA := &mockLlamaCPP{models: map[string]string{"qwen": "unloaded"}, loadDelay: 400 * time.Millisecond}
+	srvA := httptest.NewServer(mockA.handler())
+	defer srvA.Close()
+	mockB := &mockLlamaCPP{models: map[string]string{"gemma": "unloaded"}}
+	srvB := httptest.NewServer(mockB.handler())
+	defer srvB.Close()
+
+	cfg := &Config{
+		SwapTimeout: 30 * time.Second,
+		Backends: []BackendConfig{
+			{Name: "a", Type: "llamacpp", BaseURL: srvA.URL},
+			{Name: "b", Type: "llamacpp", BaseURL: srvB.URL},
+		},
+	}
+	r := NewRouter(cfg)
+	r.DiscoverAll(context.Background())
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		doRequest(t, r, "POST", "/v1/chat/completions", `{"model":"qwen"}`)
+	}()
+	time.Sleep(50 * time.Millisecond) // let a's load window open
+
+	start := time.Now()
+	rec := doRequest(t, r, "POST", "/v1/chat/completions", `{"model":"gemma"}`)
+	elapsed := time.Since(start)
+	<-done
+
+	if rec.Code != 200 {
+		t.Fatalf("b request: status %d: %s", rec.Code, rec.Body.String())
+	}
+	if elapsed < 300*time.Millisecond {
+		t.Fatalf("b was forwarded after %s, want it to wait for a's load", elapsed)
+	}
+	mockA.mu.Lock()
+	status := mockA.models["qwen"]
+	unloads := len(mockA.unloadCalls)
+	mockA.mu.Unlock()
+	if status != "unloaded" {
+		t.Fatalf("a's model = %q after b's request, want unloaded (freed for b)", status)
+	}
+	if unloads == 0 {
+		t.Fatalf("a's model was never unloaded")
+	}
+}
+
+func TestRequestWaitsForOtherBackendLoadingTimeout(t *testing.T) {
+	// The wait is bounded by swap_timeout: a backend whose load runs long
+	// must not block other backends forever.
+	mockA := &mockLlamaCPP{models: map[string]string{"qwen": "unloaded"}, loadDelay: 3 * time.Second}
+	srvA := httptest.NewServer(mockA.handler())
+	defer srvA.Close()
+	mockB := &mockLlamaCPP{models: map[string]string{"gemma": "unloaded"}}
+	srvB := httptest.NewServer(mockB.handler())
+	defer srvB.Close()
+
+	cfg := &Config{
+		SwapTimeout: 200 * time.Millisecond,
+		Backends: []BackendConfig{
+			{Name: "a", Type: "llamacpp", BaseURL: srvA.URL},
+			{Name: "b", Type: "llamacpp", BaseURL: srvB.URL},
+		},
+	}
+	r := NewRouter(cfg)
+	r.DiscoverAll(context.Background())
+
+	go func() {
+		doRequest(t, r, "POST", "/v1/chat/completions", `{"model":"qwen"}`)
+	}()
+	time.Sleep(50 * time.Millisecond)
+
+	start := time.Now()
+	rec := doRequest(t, r, "POST", "/v1/chat/completions", `{"model":"gemma"}`)
+	elapsed := time.Since(start)
+
+	if rec.Code != 200 {
+		t.Fatalf("b request: status %d: %s", rec.Code, rec.Body.String())
+	}
+	if elapsed > time.Second {
+		t.Fatalf("b waited %s, want the %s timeout to release it", elapsed, cfg.SwapTimeout)
+	}
+}
+
+func TestCanceledRequestWaitingForLoadFreesNothing(t *testing.T) {
+	// A client that leaves while waiting for another backend's load ends the
+	// request: the wait stops and the other backend's model is left alone.
+	mockA := &mockLlamaCPP{models: map[string]string{"qwen": "unloaded"}, loadDelay: 400 * time.Millisecond}
+	srvA := httptest.NewServer(mockA.handler())
+	defer srvA.Close()
+	mockB := &mockLlamaCPP{models: map[string]string{"gemma": "unloaded"}}
+	srvB := httptest.NewServer(mockB.handler())
+	defer srvB.Close()
+
+	cfg := &Config{
+		SwapTimeout: 30 * time.Second,
+		Backends: []BackendConfig{
+			{Name: "a", Type: "llamacpp", BaseURL: srvA.URL},
+			{Name: "b", Type: "llamacpp", BaseURL: srvB.URL},
+		},
+	}
+	r := NewRouter(cfg)
+	r.DiscoverAll(context.Background())
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		doRequest(t, r, "POST", "/v1/chat/completions", `{"model":"qwen"}`)
+	}()
+	time.Sleep(50 * time.Millisecond) // a is loading; its window is open
+
+	req := httptest.NewRequest("POST", "/v1/chat/completions", strings.NewReader(`{"model":"gemma"}`))
+	ctx, cancel := context.WithCancel(req.Context())
+	req = req.WithContext(ctx)
+	w := httptest.NewRecorder()
+	go func() {
+		time.Sleep(100 * time.Millisecond) // cancel while b waits for a's load
+		cancel()
+	}()
+	start := time.Now()
+	r.HandleV1(w, req)
+	elapsed := time.Since(start)
+	<-done
+
+	if elapsed > 300*time.Millisecond {
+		t.Fatalf("b's request took %s, want it to stop when canceled", elapsed)
+	}
+	mockA.mu.Lock()
+	unloads := len(mockA.unloadCalls)
+	mockA.mu.Unlock()
+	if unloads != 0 {
+		t.Fatalf("a's model unload calls = %d, want 0 (the canceled request should free nothing)", unloads)
+	}
+}
+
+func TestCanceledLoadKeepsWindowUntilBackendAnswers(t *testing.T) {
+	// A client that cancels mid-load leaves the backend loading with its API
+	// down: the load window must outlive the request (a poller closes it once
+	// the backend answers again), so a request to another backend waits for
+	// the load and frees the GPU instead of contending with it.
+	mockA := &mockLlamaCPP{models: map[string]string{"qwen": "unloaded"}, loadDelay: 600 * time.Millisecond}
+	srvA := httptest.NewServer(mockA.handler())
+	defer srvA.Close()
+	mockB := &mockLlamaCPP{models: map[string]string{"gemma": "unloaded"}}
+	srvB := httptest.NewServer(mockB.handler())
+	defer srvB.Close()
+
+	cfg := &Config{
+		SwapTimeout: 30 * time.Second,
+		Backends: []BackendConfig{
+			{Name: "a", Type: "llamacpp", BaseURL: srvA.URL},
+			{Name: "b", Type: "llamacpp", BaseURL: srvB.URL},
+		},
+	}
+	r := NewRouter(cfg)
+	r.DiscoverAll(context.Background())
+
+	// a's request is canceled mid-load: its forward fails and the window is
+	// handed to the poller, while a keeps loading with its API down.
+	reqA := httptest.NewRequest("POST", "/v1/chat/completions", strings.NewReader(`{"model":"qwen"}`))
+	ctxA, cancelA := context.WithCancel(reqA.Context())
+	reqA = reqA.WithContext(ctxA)
+	wA := httptest.NewRecorder()
+	go func() {
+		time.Sleep(100 * time.Millisecond)
+		cancelA()
+	}()
+	go func() { r.HandleV1(wA, reqA) }()
+	time.Sleep(150 * time.Millisecond) // a is still loading; the window must be open
+
+	start := time.Now()
+	recB := doRequest(t, r, "POST", "/v1/chat/completions", `{"model":"gemma"}`)
+	elapsed := time.Since(start)
+
+	if recB.Code != 200 {
+		t.Fatalf("b request: status %d: %s", recB.Code, recB.Body.String())
+	}
+	// b waited for a's load (via the poller) instead of charging into it:
+	// a's load ends ~600ms after it started, b arrived at ~150ms.
+	if elapsed < 300*time.Millisecond {
+		t.Fatalf("b was forwarded after %s, want it to wait for a's load", elapsed)
+	}
+	mockA.mu.Lock()
+	status := mockA.models["qwen"]
+	unloads := len(mockA.unloadCalls)
+	mockA.mu.Unlock()
+	if status != "unloaded" || unloads == 0 {
+		t.Fatalf("a's model: status %q, unload calls %d; want unloaded", status, unloads)
 	}
 }
 

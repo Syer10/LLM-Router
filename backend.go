@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"net/http"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -99,6 +100,12 @@ type Router struct {
 	cfgs     map[string]BackendConfig
 	order    []string
 	jobs     *jobRunner
+
+	// loadMu guards loading: the open model-load window of each backend
+	// (closed when its loading forward returns). Requests to other backends
+	// wait for these windows so they do not contend with a load in progress.
+	loadMu  sync.Mutex
+	loading map[string]chan struct{}
 }
 
 func NewRouter(cfg *Config) *Router {
@@ -106,6 +113,7 @@ func NewRouter(cfg *Config) *Router {
 		cfg:      cfg,
 		backends: map[string]Backend{},
 		cfgs:     map[string]BackendConfig{},
+		loading:  map[string]chan struct{}{},
 	}
 	for _, bc := range cfg.Backends {
 		var b Backend

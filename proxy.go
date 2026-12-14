@@ -158,16 +158,18 @@ func (r *Router) handleGeneric(w http.ResponseWriter, req *http.Request, subpath
 	}
 
 	// Resolve and rewrite the model when the request carries one.
+	var realModel string
 	if len(body) > 0 {
 		var payload map[string]any
 		if json.Unmarshal(body, &payload) == nil {
 			if model, ok := payload["model"].(string); ok && model != "" {
-				resolved, realModel, err := r.Resolve(model)
+				resolved, resolvedModel, err := r.Resolve(model)
 				if err != nil {
 					writeOpenAIError(w, http.StatusNotFound, err.Error())
 					return
 				}
 				b = resolved
+				realModel = resolvedModel
 				payload["model"] = realModel
 				body, _ = json.Marshal(payload)
 				log.Printf("routing %q -> %s/%s (%s %s)", model, b.Name(), logSafe(realModel), req.Method, logSafe(subpath))
@@ -177,12 +179,33 @@ func (r *Router) handleGeneric(w http.ResponseWriter, req *http.Request, subpath
 
 	// Free the local GPU for this backend: release every other active GPU
 	// backend (kobold unloads, owned processes are killed) and any running
-	// job, so the model loads into a free GPU.
+	// job, so the model loads into a free GPU. A backend that is still
+	// loading a model cannot be freed (its API is down mid-load), so wait
+	// for those loads to finish first — a client that leaves during the
+	// wait ends the request: free nothing, serve nothing.
+	var endLoad func()
+	handoff := false
 	if r.cfgs[b.Name()].UsesGPU() {
+		r.waitOtherLoads(b.Name(), r.cfg.SwapTimeout, req.Context())
+		if req.Context().Err() != nil {
+			return
+		}
 		if r.jobs != nil {
 			r.jobs.preempt()
 		}
 		r.freeOtherGPU(b)
+		// Open a load window for the duration of the forward when serving
+		// this request will make the backend unresponsive (loading a model,
+		// starting its process): requests to other backends wait for it
+		// instead of contending for VRAM.
+		if willLoad(b, realModel) {
+			endLoad = r.beginLoad(b.Name())
+			defer func() {
+				if !handoff {
+					endLoad()
+				}
+			}()
+		}
 	}
 	if err := b.EnsureLoaded(req.Context(), ""); err != nil {
 		log.Printf("ensure loaded %s: %v", b.Name(), err)
@@ -200,6 +223,14 @@ func (r *Router) handleGeneric(w http.ResponseWriter, req *http.Request, subpath
 	if err != nil {
 		log.Printf("forward to %s: %v", b.Name(), err)
 		writeOpenAIError(w, http.StatusBadGateway, err.Error())
+		if endLoad != nil && req.Context().Err() != nil {
+			// The client canceled mid-flight: the backend may still be
+			// loading with its API down. Hand the load window to a poller
+			// that keeps it open until the backend answers again, so other
+			// backends wait for the load instead of contending with it.
+			handoff = true
+			go r.trackLoadUntilResponsive(b, endLoad)
+		}
 		return
 	}
 	defer resp.Body.Close()

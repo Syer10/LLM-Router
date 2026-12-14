@@ -4,6 +4,16 @@ All notable changes to this project are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Changed
+
+- **Requests to one backend wait for another backend's model load** — a backend loading a model is unresponsive (its API is down mid-load), so its GPU could not be freed and two models would contend for VRAM. The request path (and `POST /admin/load` for llama.cpp) now opens a load window around a forward that will make the backend load, and other backends' requests wait for open windows. Koboldcpp windows cover the whole request (its API is single-threaded), llama.cpp windows cover the load, and an owned process's start counts as a load. The wait is bounded by `swap_timeout` — repurposed for this; it was legacy and unused. A client that cancels during the wait ends its request (nothing is freed); a client that cancels mid-load hands the load window to a poller that keeps it open until the backend answers again, so other backends still wait for the load instead of contending with it.
+
+### Fixed
+
+- **A llama.cpp model still loading no longer keeps the VRAM after the GPU is freed for another backend** — freeing the GPU could hit `400 "model is not running"` when the model was mid-load: the unload was refused, the load finished right after, and the next model contended with it for VRAM. `LlamaCPP.FreeGPU` now refreshes the server's model status before acting (the tracked status can be minutes stale, since discovery is periodic) and waits for a loading model to settle, then unloads it, up to a 60s deadline. The request path (`freeOtherGPU`) also refreshes each backend before checking whether it holds the GPU, like the admin path already did — a backend that died since the last discovery is no longer pointlessly "released" (and no longer blocks the request for the unload timeout).
+
 ## [1.4.1] - 2026-12-06
 
 ### Added
