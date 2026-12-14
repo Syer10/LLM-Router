@@ -65,9 +65,9 @@ func NewKoboldCPP(cfg BackendConfig, swapTimeout time.Duration) *KoboldCPP {
 	return k
 }
 
-func (k *KoboldCPP) Name() string   { return k.cfg.Name }
-func (k *KoboldCPP) Type() string   { return "koboldcpp" }
-func (k *KoboldCPP) Touch()         { k.actMu.Lock(); k.lastAct = time.Now(); k.actMu.Unlock() }
+func (k *KoboldCPP) Name() string { return k.cfg.Name }
+func (k *KoboldCPP) Type() string { return "koboldcpp" }
+func (k *KoboldCPP) Touch()       { k.actMu.Lock(); k.lastAct = time.Now(); k.actMu.Unlock() }
 func (k *KoboldCPP) LastActivity() time.Time {
 	k.actMu.Lock()
 	defer k.actMu.Unlock()
@@ -391,6 +391,11 @@ func (k *KoboldCPP) LoadModel(ctx context.Context, model string) error {
 // FreeGPU unloads the current model (VRAM is freed, the process stays up).
 // It takes freeMu (not a request-path lock) so concurrent unloads serialize
 // with each other without stalling the requests that EnsureLoaded serves.
+//
+// koboldcpp's API is single-threaded: while it is generating, an unload
+// request is not read (and the send itself can time out). The unload is
+// therefore re-sent on each poll, so it lands as soon as the backend frees
+// up, within a bounded wait.
 func (k *KoboldCPP) FreeGPU(ctx context.Context) error {
 	k.freeMu.Lock()
 	defer k.freeMu.Unlock()
@@ -401,19 +406,38 @@ func (k *KoboldCPP) FreeGPU(ctx context.Context) error {
 	// (and the idle loop doesn't re-trigger) while we work.
 	k.setState(StateSwapping)
 
-	if resp, err := k.adminReq(ctx, http.MethodPost, "/api/admin/reload_config",
-		map[string]string{"filename": "unload_model"}); err == nil {
+	sendUnload := func() error {
+		resp, err := k.adminReq(ctx, http.MethodPost, "/api/admin/reload_config",
+			map[string]string{"filename": "unload_model"})
+		if err != nil {
+			return err
+		}
 		resp.Body.Close()
+		return nil
 	}
+	if err := sendUnload(); err != nil {
+		log.Printf("[%s] unload request: %v", k.cfg.Name, err)
+	}
+
 	deadline := time.Now().Add(60 * time.Second)
 	for time.Now().Before(deadline) {
 		time.Sleep(2 * time.Second)
-		if loaded, _, err := k.currentModel(ctx); err == nil && !loaded {
+		loaded, _, err := k.currentModel(ctx)
+		if err != nil {
+			// Busy or unreachable: the unload has not landed yet.
+			continue
+		}
+		if !loaded {
 			k.stateMu.Lock()
 			k.loadedModel = ""
 			k.state = StateUnloaded
 			k.stateMu.Unlock()
 			return nil
+		}
+		// Still loaded: the first unload may never have been read (the API
+		// was busy) — re-send so it lands when the backend frees up.
+		if err := sendUnload(); err != nil {
+			log.Printf("[%s] unload request: %v", k.cfg.Name, err)
 		}
 	}
 	// Timed out: the model is presumably still loaded.

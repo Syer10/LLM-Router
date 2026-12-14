@@ -1250,10 +1250,9 @@ type mockLlamaCPP struct {
 	// running" for a model whose status is "loading", like the real server.
 	refuseUnloadLoading bool
 	// settleAfter flips every "loading" model to "loaded" this long after the
-	// first refused unload (the load finishing behind the router's back); 0
-	// disables it.
+	// first /models call (the load finishing on its own); 0 disables it.
 	settleAfter time.Duration
-	settled     map[string]bool
+	settleStart time.Time
 	// loadDelay makes /v1/chat/completions block this long before answering
 	// (the model loads inside the request) and mark the requested model
 	// loaded; 0 disables it.
@@ -1275,6 +1274,17 @@ func (m *mockLlamaCPP) handler() http.Handler {
 		}
 		m.mu.Lock()
 		loading := m.loading
+		if m.settleAfter > 0 {
+			if m.settleStart.IsZero() {
+				m.settleStart = time.Now()
+			} else if time.Since(m.settleStart) >= m.settleAfter {
+				for name, s := range m.models {
+					if s == "loading" {
+						m.models[name] = "loaded"
+					}
+				}
+			}
+		}
 		m.mu.Unlock()
 		if loading {
 			w.WriteHeader(http.StatusInternalServerError)
@@ -1319,18 +1329,6 @@ func (m *mockLlamaCPP) handler() http.Handler {
 		m.mu.Lock()
 		m.unloadCalls = append(m.unloadCalls, in.Model)
 		if m.refuseUnloadLoading && m.models[in.Model] == "loading" {
-			if m.settleAfter > 0 && !m.settled[in.Model] {
-				if m.settled == nil {
-					m.settled = map[string]bool{}
-				}
-				m.settled[in.Model] = true
-				go func(name string) {
-					time.Sleep(m.settleAfter)
-					m.mu.Lock()
-					m.models[name] = "loaded"
-					m.mu.Unlock()
-				}(in.Model)
-			}
 			m.mu.Unlock()
 			w.WriteHeader(http.StatusBadRequest)
 			json.NewEncoder(w).Encode(map[string]any{"error": map[string]any{
@@ -1624,9 +1622,10 @@ func TestLlamaCPPFreeGPUUnloadsModels(t *testing.T) {
 
 func TestLlamaCPPFreeGPUWaitsForLoadingModel(t *testing.T) {
 	// The incident: a model was still loading when the GPU was freed for
-	// another backend. The server refuses to unload it (400 "model is not
-	// running"), the load finishes right after, and the model would keep the
-	// VRAM. FreeGPU must wait for the load to settle and unload it anyway.
+	// another backend. Unloading it mid-load makes the server force-kill the
+	// load (400 "model is not running"), killing the in-flight request; the
+	// load finishes on its own shortly after. FreeGPU must wait for the load
+	// to settle, then unload it — without force-killing it.
 	mock := &mockLlamaCPP{
 		models:              map[string]string{"Qwen4-35B": "loading"},
 		refuseUnloadLoading: true,
@@ -1650,8 +1649,8 @@ func TestLlamaCPPFreeGPUWaitsForLoadingModel(t *testing.T) {
 	if status != "unloaded" {
 		t.Fatalf("model status after free = %q, want unloaded", status)
 	}
-	if unloads < 2 {
-		t.Fatalf("unload calls = %d, want a retry after the load settled", unloads)
+	if unloads != 1 {
+		t.Fatalf("unload calls = %d, want exactly 1 (after the load settled)", unloads)
 	}
 	if l.GPUActive() {
 		t.Fatalf("GPUActive = true, want false (no models loaded)")

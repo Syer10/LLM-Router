@@ -4,6 +4,13 @@ All notable changes to this project are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Fixed
+
+- **Unloading a loading model no longer force-kills the in-flight load** — llama.cpp's `/models/unload` answers a loading model with `400 "model is not running"` and force-kills the load; FreeGPU's retry loop was force-killing fresh loads over and over (every in-flight request got `500 failed to load`). `LlamaCPP.FreeGPU` now leaves loading models alone until the load settles, then unloads once.
+- **Koboldcpp's unload is re-sent until it lands** — koboldcpp's API is single-threaded: while it is generating, an unload request is not read (and the send itself can time out), so the router waited out the full 60s and gave up, leaving the model loaded. `KoboldCPP.FreeGPU` now logs send failures and re-sends the unload on each poll, so it lands as soon as the backend frees up, within the same bounded wait.
+
 ## [1.4.2] - 2026-12-14
 
 ### Changed

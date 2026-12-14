@@ -306,20 +306,28 @@ func (l *LlamaCPP) GPUActive() bool {
 //
 // The tracked status can be stale — the server manages its own models (LRU
 // eviction, on-demand loads) and discovery is periodic — so FreeGPU refreshes
-// before acting and re-checks after. A model that is still loading answers
-// 400 "model is not running" to /models/unload and finishes loading right
-// after, keeping the VRAM: FreeGPU waits for such a load to settle and then
-// unloads it, up to a deadline.
+// before acting and re-checks after. Unloading a model that is still loading
+// makes the server force-kill the in-flight load (400 "model is not running"),
+// so loading models are left alone until the load settles; loaded models are
+// unloaded, and a refused unload (stale status) is retried, up to a deadline.
 func (l *LlamaCPP) FreeGPU(ctx context.Context) error {
 	deadline := time.Now().Add(60 * time.Second)
 	for {
 		discErr := l.Discover(ctx)
-		still, refused := 0, false
+		still, loading, refused := 0, 0, false
 		for name, status := range l.ModelStatuses() {
 			if status != "loaded" && status != "loading" {
 				continue
 			}
 			still++
+			if status == "loading" {
+				// The server force-kills a model that is still loading when
+				// it is unloaded (400 "model is not running"), killing the
+				// in-flight load with it. Wait for the load to settle and
+				// unload once it is loaded.
+				loading++
+				continue
+			}
 			if err := l.UnloadModel(ctx, name); err != nil {
 				refused = true
 				log.Printf("[%s] unload %q: %v", l.cfg.Name, name, err)
@@ -336,10 +344,7 @@ func (l *LlamaCPP) FreeGPU(ctx context.Context) error {
 		if !time.Now().Before(deadline) {
 			return fmt.Errorf("timed out freeing GPU: %d model(s) still loaded", still)
 		}
-		if refused {
-			// A refused unload usually means the model is still loading (400
-			// "model is not running"); it will finish loading and keep the VRAM,
-			// so wait for the load to settle and try again.
+		if refused || loading > 0 {
 			time.Sleep(2 * time.Second)
 		}
 	}
