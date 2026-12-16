@@ -1260,6 +1260,18 @@ type mockLlamaCPP struct {
 	// loading marks a loadDelay chat request in flight: the control API
 	// answers 500 while it is set (the backend is unresponsive mid-load).
 	loading bool
+	// realtimeUnload emulates the real server's model API: unload answers
+	// 400 "model is not running" for a model that is not running, and the
+	// unload itself is asynchronous (the status stays until the model stops)
+	// unless the request carries wait=1, which blocks for unloadSettle and
+	// then flips the status. ignoreWait makes wait=1 behave as absent (an
+	// older server); settleAfterCalls flips the status after that many unload
+	// calls (0 disables it), emulating the monitor recording the exit.
+	realtimeUnload   bool
+	ignoreWait       bool
+	unloadSettle     time.Duration
+	settleAfterCalls int
+	unloadAt         []time.Time
 }
 
 func (m *mockLlamaCPP) handler() http.Handler {
@@ -1320,14 +1332,23 @@ func (m *mockLlamaCPP) handler() http.Handler {
 		json.NewDecoder(r.Body).Decode(&in)
 		m.mu.Lock()
 		loading := m.loading
+		status := m.models[in.Model]
 		m.mu.Unlock()
 		if loading {
 			w.WriteHeader(http.StatusInternalServerError)
 			json.NewEncoder(w).Encode(map[string]any{"error": "model is loading"})
 			return
 		}
+		if m.realtimeUnload && status != "loaded" && status != "loading" {
+			w.WriteHeader(http.StatusBadRequest)
+			json.NewEncoder(w).Encode(map[string]any{"error": map[string]any{
+				"code": 400, "message": "model is not running", "type": "invalid_request_error",
+			}})
+			return
+		}
 		m.mu.Lock()
-		m.unloadCalls = append(m.unloadCalls, in.Model)
+		m.unloadCalls = append(m.unloadCalls, in.Model+"?wait="+r.URL.Query().Get("wait"))
+		m.unloadAt = append(m.unloadAt, time.Now())
 		if m.refuseUnloadLoading && m.models[in.Model] == "loading" {
 			m.mu.Unlock()
 			w.WriteHeader(http.StatusBadRequest)
@@ -1336,7 +1357,15 @@ func (m *mockLlamaCPP) handler() http.Handler {
 			}})
 			return
 		}
-		m.models[in.Model] = "unloaded"
+		async := m.realtimeUnload && (r.URL.Query().Get("wait") != "1" || m.ignoreWait)
+		if !async {
+			if m.realtimeUnload {
+				time.Sleep(m.unloadSettle) // the model takes a moment to stop
+			}
+			m.models[in.Model] = "unloaded"
+		} else if m.settleAfterCalls > 0 && len(m.unloadCalls) >= m.settleAfterCalls {
+			m.models[in.Model] = "unloaded"
+		}
 		m.mu.Unlock()
 		json.NewEncoder(w).Encode(map[string]any{"success": true})
 	})
@@ -1691,6 +1720,74 @@ func TestLlamaCPPFreeGPURefreshesBeforeUnloading(t *testing.T) {
 	}
 	if l.GPUActive() {
 		t.Fatalf("GPUActive = true, want false")
+	}
+}
+
+func TestLlamaCPPFreeGPUUnloadsSynchronously(t *testing.T) {
+	// The server's unload is asynchronous: the model keeps reporting "loaded"
+	// until its process exits. wait=1 blocks until the model is gone, so one
+	// unload per model settles the GPU instead of a re-send storm.
+	mock := &mockLlamaCPP{
+		models:         map[string]string{"Qwen4-35B": "loaded"},
+		realtimeUnload: true,
+		unloadSettle:   200 * time.Millisecond,
+	}
+	srv := httptest.NewServer(mock.handler())
+	defer srv.Close()
+
+	cfg := &Config{Backends: []BackendConfig{{Name: "llama", Type: "llamacpp", BaseURL: srv.URL}}}
+	r := NewRouter(cfg)
+	l := r.backends["llama"].(*LlamaCPP)
+
+	if err := l.FreeGPU(context.Background()); err != nil {
+		t.Fatalf("free GPU: %v", err)
+	}
+	mock.mu.Lock()
+	unloads := append([]string(nil), mock.unloadCalls...)
+	mock.mu.Unlock()
+	if len(unloads) != 1 {
+		t.Fatalf("unload calls = %d (%v), want exactly 1", len(unloads), unloads)
+	}
+	if unloads[0] != "Qwen4-35B?wait=1" {
+		t.Fatalf("unload call = %q, want Qwen4-35B?wait=1 (synchronous unload)", unloads[0])
+	}
+	if l.GPUActive() {
+		t.Fatalf("GPUActive = true, want false (model unloaded)")
+	}
+}
+
+func TestLlamaCPPFreeGPUPacesRetries(t *testing.T) {
+	// An older server ignores wait=1 and unloads asynchronously: the model
+	// keeps reporting "loaded" for a while. FreeGPU must re-check at a paced
+	// interval, not in a tight loop hammering the server.
+	mock := &mockLlamaCPP{
+		models:           map[string]string{"Qwen4-35B": "loaded"},
+		realtimeUnload:   true,
+		ignoreWait:       true,
+		settleAfterCalls: 2,
+	}
+	srv := httptest.NewServer(mock.handler())
+	defer srv.Close()
+
+	cfg := &Config{Backends: []BackendConfig{{Name: "llama", Type: "llamacpp", BaseURL: srv.URL}}}
+	r := NewRouter(cfg)
+	l := r.backends["llama"].(*LlamaCPP)
+
+	if err := l.FreeGPU(context.Background()); err != nil {
+		t.Fatalf("free GPU: %v", err)
+	}
+	mock.mu.Lock()
+	unloads := len(mock.unloadCalls)
+	at := append([]time.Time(nil), mock.unloadAt...)
+	mock.mu.Unlock()
+	if unloads != 2 {
+		t.Fatalf("unload calls = %d, want 2 (the model only stops after the second)", unloads)
+	}
+	if gap := at[1].Sub(at[0]); gap < 1800*time.Millisecond {
+		t.Fatalf("re-send after %v, want >= ~2s (paced re-check, not a tight loop)", gap)
+	}
+	if l.GPUActive() {
+		t.Fatalf("GPUActive = true, want false (model unloaded)")
 	}
 }
 

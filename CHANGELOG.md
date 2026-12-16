@@ -4,6 +4,12 @@ All notable changes to this project are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Fixed
+
+- **Freeing a llama.cpp GPU no longer hammers the server with unload requests** — the server's `/models/unload` is asynchronous: it answers `200` right away, but the model keeps reporting `loaded` until its process exits. `LlamaCPP.FreeGPU` re-discovered and re-sent the unload immediately on every such iteration (it only paced refused/loading cases), so the server logged `stopping model instance` over and over while the model was still stopping. Unloads now use the server's synchronous form (`POST /models/unload?wait=1`, which blocks until the model is gone; older servers ignore the parameter), and the retry loop paces every re-check at 2s.
+
 ## [1.4.3] - 2026-12-14
 
 ### Fixed

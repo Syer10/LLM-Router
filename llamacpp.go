@@ -310,11 +310,13 @@ func (l *LlamaCPP) GPUActive() bool {
 // makes the server force-kill the in-flight load (400 "model is not running"),
 // so loading models are left alone until the load settles; loaded models are
 // unloaded, and a refused unload (stale status) is retried, up to a deadline.
+// Unloads are synchronous (wait=1) and re-checks are paced, so a model that
+// is still stopping is not re-unloaded in a tight loop.
 func (l *LlamaCPP) FreeGPU(ctx context.Context) error {
 	deadline := time.Now().Add(60 * time.Second)
 	for {
 		discErr := l.Discover(ctx)
-		still, loading, refused := 0, 0, false
+		still := 0
 		for name, status := range l.ModelStatuses() {
 			if status != "loaded" && status != "loading" {
 				continue
@@ -325,11 +327,9 @@ func (l *LlamaCPP) FreeGPU(ctx context.Context) error {
 				// it is unloaded (400 "model is not running"), killing the
 				// in-flight load with it. Wait for the load to settle and
 				// unload once it is loaded.
-				loading++
 				continue
 			}
 			if err := l.UnloadModel(ctx, name); err != nil {
-				refused = true
 				log.Printf("[%s] unload %q: %v", l.cfg.Name, name, err)
 			}
 		}
@@ -344,9 +344,11 @@ func (l *LlamaCPP) FreeGPU(ctx context.Context) error {
 		if !time.Now().Before(deadline) {
 			return fmt.Errorf("timed out freeing GPU: %d model(s) still loaded", still)
 		}
-		if refused || loading > 0 {
-			time.Sleep(2 * time.Second)
-		}
+		// Pace every re-check: a successful unload is asynchronous on the
+		// server (the model keeps reporting "loaded" until its process exits),
+		// so re-discovering immediately would hammer the server with unload
+		// requests while the model is still stopping.
+		time.Sleep(2 * time.Second)
 	}
 }
 
@@ -386,9 +388,11 @@ func (l *LlamaCPP) LoadModel(ctx context.Context, model string) error {
 }
 
 // UnloadModel asks the server to unload a model (router mode), freeing its
-// VRAM.
+// VRAM. wait=1 makes the server block until the model is actually gone:
+// without it the unload is asynchronous and the model keeps reporting
+// "loaded" until its process exits.
 func (l *LlamaCPP) UnloadModel(ctx context.Context, model string) error {
-	return l.modelAction(ctx, "/models/unload", model)
+	return l.modelAction(ctx, "/models/unload?wait=1", model)
 }
 
 // ReloadModels refreshes the server's model list from its source (router
